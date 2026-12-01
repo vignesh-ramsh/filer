@@ -3,7 +3,7 @@
   "audit": true,
   "fields": [
     {"id": "AA01", "name": "file_id", "type": "STRING", "length": 32, "required": true, "unique": true},
-    {"id": "AA02", "name": "storage", "type": "SELECT", "required": true, "default": "local", "options": ["local", "s3"]},
+    {"id": "AA02", "name": "storage", "type": "STRING", "length": 40, "required": true, "default": "local"},
     {"id": "AA03", "name": "storage_key", "type": "STRING", "length": 255, "required": true, "unique": true},
     {"id": "AA04", "name": "original_filename", "type": "STRING", "length": 255, "required": true},
     {"id": "AA05", "name": "content_type", "type": "STRING", "length": 127, "required": true},
@@ -15,5 +15,6 @@
     {"id": "AB01", "name": "path", "type": "STRING", "length": 255, "required": true, "default": "ungrouped"}
   ],
   "index": [{"key": "idx_filerfile_checksum", "fields": ["checksum"]}, {"key": "idx_filerfile_status", "fields": ["status"]},
-            {"key": "idx_filerfile_path", "fields": ["path"]}]
+            {"key": "idx_filerfile_path", "fields": ["path"]},
+            {"key": "idx_filerfile_storage", "fields": ["storage"]}]
 }

@@ -23,6 +23,8 @@ from __future__ import annotations
 import asyncio
 import errno
 import hashlib
+import io
+import json
 import os
 import shutil
 import threading
@@ -30,6 +32,7 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Protocol
+from urllib.parse import quote, urlsplit
 
 import arc
 from arc import permissions
@@ -55,12 +58,58 @@ def stream_chunk_bytes() -> int:
     return min(max(kb, _MIN_STREAM_CHUNK_KB), _MAX_STREAM_CHUNK_KB) * 1024
 
 
+@dataclass(frozen=True)
+class StorageConfig:
+    """One named storage (a `FilerStorage` row), as the providers need it. Secrets are never held here:
+    `key_id_ref` and `secret_ref` are the NAMES of secret settings, read (revealed) at the moment a call needs
+    them. The local storage has no config (its folder is `filer_local_root`)."""
+
+    title: str
+    kind: str  # "s3" or "crate"
+    endpoint: str = ""
+    bucket: str = ""
+    region: str = ""
+    key_id_ref: str = ""
+    secret_ref: str = ""
+    redirect_always: bool = False
+    redirect_over_mb: int = 0
+    uploads_enabled: bool = True
+    options: Any = None  # a dict of tuning values (see S3Settings.read / CrateSettings.read), or None
+
+    def option(self, name: str, default: Any = None) -> Any:
+        options = self.options if isinstance(self.options, dict) else {}
+        value = options.get(name)
+        return default if value in (None, "") else value
+
+
+def _secret_value(ref: str) -> str | None:
+    """The value of the secret setting called `ref`, or None when it is not set."""
+    return arc.settings.get(ref, reveal=True) if ref else None
+
+
 class StorageProvider(Protocol):
-    async def save(self, key: str, content: bytes, *, content_type: str) -> None: ...
-    async def save_file(self, key: str, source: Path, *, size: int, content_type: str, move: bool = False) -> None: ...
-    async def read(self, key: str) -> bytes: ...
-    async def read_stream(self, key: str, chunk_size: int | None = None) -> AsyncIterator[bytes]: ...
-    async def delete(self, key: str) -> None: ...
+    """What every kind of storage does. `config` is the named storage a call is for (None only for local disk, which has none);
+    `filename` is the user's original file name, which a storage may keep next to the bytes (Crate does)."""
+
+    async def save(
+        self, key: str, content: bytes, *, content_type: str, config: StorageConfig | None = None, filename: str | None = None
+    ) -> None: ...
+    async def save_file(
+        self,
+        key: str,
+        source: Path,
+        *,
+        size: int,
+        content_type: str,
+        move: bool = False,
+        config: StorageConfig | None = None,
+        filename: str | None = None,
+    ) -> None: ...
+    async def read(self, key: str, config: StorageConfig | None = None) -> bytes: ...
+    async def read_stream(
+        self, key: str, chunk_size: int | None = None, config: StorageConfig | None = None
+    ) -> AsyncIterator[bytes]: ...
+    async def delete(self, key: str, config: StorageConfig | None = None) -> None: ...
     async def link_or_copy(self, existing_key: str, new_key: str) -> None: ...
 
 
@@ -122,7 +171,7 @@ class LocalProvider:
             current = current / part
             permissions.create_private_dir(current, permissions.SHARED_DIR_MODE)
 
-    async def save(self, key: str, content: bytes, *, content_type: str) -> None:
+    async def save(self, key: str, content: bytes, *, content_type: str, config=None, filename=None) -> None:
         root = self._root()  # a setting: read here on the event loop, not in the thread below
 
         def _do() -> None:
@@ -135,7 +184,9 @@ class LocalProvider:
 
         await asyncio.to_thread(_do)
 
-    async def save_file(self, key: str, source: Path, *, size: int, content_type: str, move: bool = False) -> None:
+    async def save_file(
+        self, key: str, source: Path, *, size: int, content_type: str, move: bool = False, config=None, filename=None
+    ) -> None:
         """Keep the file at `source` under `key`, without reading it into memory. `move=True` hands the source
         over: it is renamed into place (instant, nothing copied) when it is on the same filesystem as the
         storage root, and copied then removed when it is not. The stored file is created closed to other users
@@ -161,10 +212,10 @@ class LocalProvider:
 
         await asyncio.to_thread(_do)
 
-    async def read(self, key: str) -> bytes:
+    async def read(self, key: str, config=None) -> bytes:
         return await asyncio.to_thread(self._resolve(key).read_bytes)
 
-    async def read_stream(self, key: str, chunk_size: int | None = None) -> AsyncIterator[bytes]:
+    async def read_stream(self, key: str, chunk_size: int | None = None, config=None) -> AsyncIterator[bytes]:
         chunk_size = chunk_size or stream_chunk_bytes()
         path = self._resolve(key)
 
@@ -181,7 +232,7 @@ class LocalProvider:
         finally:
             await asyncio.to_thread(f.close)
 
-    async def delete(self, key: str) -> None:
+    async def delete(self, key: str, config=None) -> None:
         root = self._root()
 
         def _do() -> None:
@@ -189,6 +240,13 @@ class LocalProvider:
             path.unlink(missing_ok=True)
 
         await asyncio.to_thread(_do)
+
+    async def check(self, config=None) -> str:
+        """Is the folder there and writable? (A settings read: on the event loop.)"""
+        root = self._root()
+        if not root.is_dir() or not os.access(root, os.W_OK):
+            raise RuntimeError(f"{root} is not a writable folder")
+        return f"{root} is writable"
 
     async def link_or_copy(self, existing_key: str, new_key: str) -> None:
         root = self._root()  # once for the whole call: source, destination and folders share one root
@@ -251,22 +309,55 @@ class S3Settings:
     part_size_mb: int = 8
     concurrency: int = 4
     # downloads: a big file is sent by redirecting the browser to S3 itself (see S3Provider.redirect_url)
-    redirect_over_mb: int = 32
+    redirect_over_mb: int = 0
     public_endpoint_url: str = ""
+    redirect_always: bool = False
 
     @classmethod
-    def read(cls) -> S3Settings:
+    def read(cls, config: StorageConfig | None) -> S3Settings:
+        """The settings for the S3 storage `config`: its own connection details laid over the global filer_s3_*
+        tuning values, which are the defaults for every S3 storage."""
+        if config is None:
+            raise RuntimeError("an S3 call needs the storage it is for")
+        return cls._read_global().for_storage(config)
+
+    def for_storage(self, config: StorageConfig) -> S3Settings:
+        """These settings with everything a named storage sets itself laid over them: its address, region, the two
+        secrets it names, its redirect rule, and any tuning value in its `options`. What it leaves out stays as the
+        global setting has it."""
+        if config.kind != "s3":
+            raise RuntimeError(f"storage {config.title!r} is a {config.kind} storage, not S3")
+        return replace(
+            self,
+            region=config.region or None,
+            endpoint_url=config.endpoint or None,
+            access_key_id=_secret_value(config.key_id_ref),
+            secret_access_key=_secret_value(config.secret_ref),
+            redirect_over_mb=max(0, int(config.redirect_over_mb or 0)),
+            redirect_always=bool(config.redirect_always),
+            public_endpoint_url=str(config.option("public_endpoint", "")).strip(),
+            addressing_style=str(config.option("addressing_style", self.addressing_style)),
+            checksum_mode=str(config.option("checksum_mode", self.checksum_mode)),
+            send_acl=bool(config.option("send_acl", self.send_acl)),
+            sse=str(config.option("server_side_encryption", self.sse)),
+            sse_kms_key_id=str(config.option("sse_kms_key_id", self.sse_kms_key_id)),
+            part_size_mb=int(config.option("part_size_mb", self.part_size_mb)),
+            concurrency=int(config.option("upload_concurrency", self.concurrency)),
+            connect_timeout=int(config.option("connect_timeout_seconds", self.connect_timeout)),
+            read_timeout=int(config.option("read_timeout_seconds", self.read_timeout)),
+            max_attempts=int(config.option("max_attempts", self.max_attempts)),
+        )
+
+    @classmethod
+    def _read_global(cls) -> S3Settings:
+        """The tuning defaults (addressing, checksums, ACL, encryption, part size, timeouts...) from the settings.
+        Nothing about WHERE the bucket is: that is the storage's own."""
         sse = str(arc.settings.get("filer_s3_server_side_encryption") or "").strip()
         if sse not in ("", "AES256", "aws:kms"):
             raise RuntimeError(
                 f"'filer_s3_server_side_encryption' is set to {sse!r} - it must be empty, AES256 or aws:kms."
             )
         return cls(
-            # a blanked field is stored as an empty string: that means "not set" (boto3 rejects "" as an endpoint)
-            region=arc.settings.get("filer_s3_region") or None,
-            endpoint_url=arc.settings.get("filer_s3_endpoint_url") or None,
-            access_key_id=arc.settings.get("filer_s3_access_key_id", reveal=True),
-            secret_access_key=arc.settings.get("filer_s3_secret_access_key", reveal=True),
             addressing_style=_choice("filer_s3_addressing_style", _S3_ADDRESSING_STYLES, "auto"),
             checksum_mode=_choice("filer_s3_checksum_mode", _S3_CHECKSUM_MODES, "auto"),
             connect_timeout=_bounded("filer_s3_connect_timeout_seconds", 10, 1, 600),
@@ -277,8 +368,6 @@ class S3Settings:
             sse_kms_key_id=str(arc.settings.get("filer_s3_sse_kms_key_id") or "").strip(),
             part_size_mb=_bounded("filer_s3_part_size_mb", 8, _MIN_S3_PART_MB, _MAX_S3_PART_MB),
             concurrency=_bounded("filer_s3_upload_concurrency", 4, 1, _MAX_S3_CONCURRENCY),
-            redirect_over_mb=max(0, int(arc.settings.get("filer_s3_redirect_over_mb") or 0)),  # 0 = never
-            public_endpoint_url=str(arc.settings.get("filer_s3_public_endpoint_url") or "").strip(),
         )
 
     def client_fingerprint(self) -> str:
@@ -337,6 +426,9 @@ def _is_missing_object(exc: Exception) -> bool:
     return code in ("NoSuchKey", "404", "NotFound")
 
 
+_CLIENT_POOL_SIZE = 16
+
+
 class S3Provider:
     """Every object is uploaded with a PRIVATE ACL (unless the service refuses ACLs: `filer_s3_send_acl`),
     unconditionally - `FilerFile.private` is an ARC-layer decision (enforced by the serve endpoint), never
@@ -358,10 +450,13 @@ class S3Provider:
         self._cached_client: tuple[str, Any] | None = None
         # The client that signs download links when browsers reach S3 at another address than this server does.
         self._cached_signing_client: tuple[str, Any] | None = None
+        # Every client in use, by slot and settings hash: several named storages take turns without rebuilding.
+        self._pool: dict[str, Any] = {}
 
-    def _s3_settings(self) -> S3Settings:
-        """The S3 settings as they are NOW: read on the event loop, before a blocking call goes to a thread."""
-        return S3Settings.read()
+    def _s3_settings(self, config: StorageConfig | None = None) -> S3Settings:
+        """The S3 settings as they are NOW (for the named storage `config`, or the global ones): read on the event
+        loop, before a blocking call goes to a thread."""
+        return S3Settings.read(config)
 
     def _client(self, values: S3Settings | None = None) -> Any:
         """The client for `values` (read from the settings when not given: only do that on the event loop)."""
@@ -370,47 +465,48 @@ class S3Provider:
 
     def _cached(self, values: S3Settings, slot: str) -> Any:
         fingerprint = values.client_fingerprint()
-        cached = getattr(self, slot)
-        if cached is not None and cached[0] == fingerprint:
-            return cached[1]
-        with self._client_lock:
-            cached = getattr(self, slot)
-            if cached is not None and cached[0] == fingerprint:
-                return cached[1]
-            import boto3
+        pool_key = f"{slot}:{fingerprint}"
+        client = self._pool.get(pool_key)
+        if client is None:
+            with self._client_lock:
+                client = self._pool.get(pool_key)
+                if client is None:
+                    import boto3
 
-            client = boto3.client(
-                "s3",
-                region_name=values.region,
-                endpoint_url=values.endpoint_url,
-                aws_access_key_id=values.access_key_id,
-                aws_secret_access_key=values.secret_access_key,
-                config=_botocore_config(values),
-            )
-            setattr(self, slot, (fingerprint, client))
-            return client
+                    client = boto3.client(
+                        "s3",
+                        region_name=values.region,
+                        endpoint_url=values.endpoint_url,
+                        aws_access_key_id=values.access_key_id,
+                        aws_secret_access_key=values.secret_access_key,
+                        config=_botocore_config(values),
+                    )
+                    if len(self._pool) >= _CLIENT_POOL_SIZE:
+                        self._pool.pop(next(iter(self._pool)))  # the oldest: a changed setting leaves one behind
+                    self._pool[pool_key] = client
+        setattr(self, slot, (fingerprint, client))  # the most recent one, for whoever looks (the tests do)
+        return client
 
-    def _bucket(self) -> str:
-        bucket = arc.settings.get("filer_s3_bucket")
-        if not bucket:
-            raise RuntimeError(
-                "filer_s3_bucket is not set — run: arc settings set filer_s3_bucket <name>"
-            )
-        return bucket
+    def _bucket(self, config: StorageConfig | None = None) -> str:
+        if config is None or not config.bucket:
+            raise RuntimeError(f"storage {config.title if config else '?'!r} has no bucket set")
+        return config.bucket
 
-    async def save(self, key: str, content: bytes, *, content_type: str) -> None:
-        s3, bucket = self._s3_settings(), self._bucket()
+    async def save(self, key: str, content: bytes, *, content_type: str, config=None, filename=None) -> None:
+        s3, bucket = self._s3_settings(config), self._bucket(config)
 
         def _do() -> None:
             self._client(s3).put_object(Bucket=bucket, Key=key, Body=content, **s3.extra_args(content_type))
 
         await asyncio.to_thread(_do)
 
-    async def save_file(self, key: str, source: Path, *, size: int, content_type: str, move: bool = False) -> None:
+    async def save_file(
+        self, key: str, source: Path, *, size: int, content_type: str, move: bool = False, config=None, filename=None
+    ) -> None:
         """Upload the file at `source` (S3 never takes it over: `move` makes no difference here). A file below
         one part goes up in a single request; a bigger one as a multipart upload, `filer_s3_upload_concurrency`
         parts at a time, each read from the disk when it is sent."""
-        s3, bucket = self._s3_settings(), self._bucket()
+        s3, bucket = self._s3_settings(config), self._bucket(config)
 
         def _do() -> None:
             from boto3.s3.transfer import TransferConfig
@@ -429,7 +525,14 @@ class S3Provider:
         await asyncio.to_thread(_do)
 
     async def redirect_url(
-        self, key: str, size: int, *, content_type: str, content_disposition: str, expires: int = 300
+        self,
+        key: str,
+        size: int,
+        *,
+        content_type: str,
+        content_disposition: str,
+        expires: int = 300,
+        config=None,
     ) -> str | None:
         """A short-lived link that lets the BROWSER download the object from S3 itself, or None when this file
         should be sent through the server instead.
@@ -438,20 +541,21 @@ class S3Provider:
         them, whatever pace the client reads at (a slow client on a 1 GiB file held about 1 GiB in the worker; see
         gateway.request.FileResponse). A redirect moves the bytes off the worker altogether. It applies when:
 
-          * `filer_s3_redirect_over_mb` is above 0 and the object is bigger than that (default 32 MB: smaller files
+          * the storage's `redirect_always` is on, or its `redirect_over_mb` is above 0 and the object is bigger (smaller files
             keep streaming, so what a browser sees only changes for big downloads);
-          * the address in the link is one a browser can reach: Amazon S3 (no `filer_s3_endpoint_url`), or a
-            service whose browser-facing address is given in `filer_s3_public_endpoint_url`. A custom endpoint
+          * the address in the link is one a browser can reach: Amazon S3 (the storage has no endpoint), or a
+            service whose browser-facing address is given in the storage's `public_endpoint` option. A custom endpoint
             alone is usually an internal address (a container name, a private IP), so it is never used in a link.
 
         The link carries the object's content type and the Content-Disposition the server would have sent, valid for
         `expires` seconds. The caller has already checked who may download the file."""
-        s3 = self._s3_settings()  # a setting: read here on the event loop, not in the thread below
-        if s3.redirect_over_mb <= 0 or size <= s3.redirect_over_mb * 1024 * 1024:
+        s3 = self._s3_settings(config)  # a setting: read here on the event loop, not in the thread below
+        # `redirect_always` (a named storage's own switch) sends every download; otherwise only a big file goes
+        if not s3.redirect_always and (s3.redirect_over_mb <= 0 or size <= s3.redirect_over_mb * 1024 * 1024):
             return None
         if s3.endpoint_url and not s3.public_endpoint_url:
             return None
-        bucket = self._bucket()
+        bucket = self._bucket(config)
         signing = replace(s3, endpoint_url=s3.public_endpoint_url) if s3.endpoint_url else s3
 
         def _do() -> str:
@@ -470,8 +574,8 @@ class S3Provider:
 
         return await asyncio.to_thread(_do)
 
-    async def read(self, key: str) -> bytes:
-        s3, bucket = self._s3_settings(), self._bucket()
+    async def read(self, key: str, config=None) -> bytes:
+        s3, bucket = self._s3_settings(config), self._bucket(config)
 
         def _do() -> bytes:
             return self._get(s3, bucket, key)["Body"].read()
@@ -487,9 +591,9 @@ class S3Provider:
                 raise FileNotFoundError(key) from exc
             raise
 
-    async def read_stream(self, key: str, chunk_size: int | None = None) -> AsyncIterator[bytes]:
+    async def read_stream(self, key: str, chunk_size: int | None = None, config=None) -> AsyncIterator[bytes]:
         chunk_size = chunk_size or stream_chunk_bytes()
-        s3, bucket = self._s3_settings(), self._bucket()
+        s3, bucket = self._s3_settings(config), self._bucket(config)
 
         def _open():
             return self._get(s3, bucket, key)["Body"]
@@ -504,13 +608,23 @@ class S3Provider:
         finally:
             await asyncio.to_thread(body.close)
 
-    async def delete(self, key: str) -> None:
-        s3, bucket = self._s3_settings(), self._bucket()
+    async def delete(self, key: str, config=None) -> None:
+        s3, bucket = self._s3_settings(config), self._bucket(config)
 
         def _do() -> None:
             self._client(s3).delete_object(Bucket=bucket, Key=key)
 
         await asyncio.to_thread(_do)
+
+    async def check(self, config=None) -> str:
+        """Can ARC reach the bucket with these credentials? Reads only: the bucket is looked up, nothing is written."""
+        s3, bucket = self._s3_settings(config), self._bucket(config)
+
+        def _do() -> str:
+            self._client(s3).head_bucket(Bucket=bucket)
+            return f"bucket {bucket} is reachable"
+
+        return await asyncio.to_thread(_do)
 
     async def link_or_copy(self, existing_key: str, new_key: str) -> None:
         raise NotImplementedError(
@@ -518,4 +632,338 @@ class S3Provider:
         )
 
 
-PROVIDERS: dict[str, StorageProvider] = {"local": LocalProvider(), "s3": S3Provider()}
+# --- Crate -------------------------------------------------------------------------------------------------------
+# A separate file server (github.com/vignesh-ramsh/crate): it has its OWN HTTP API, not S3's, so it needs its own
+# provider. The API this talks to (docs/API.md in that repo):
+#   POST   /v1/files                 multipart: path, private, id, file          -> 201 file object
+#   POST   /v1/files/link/{id}       JSON {original, ttl_secs, disposition}      -> 200 {"url": ...}
+#   GET    <url from link>           no key; the bytes
+#   DELETE /v1/files/{id}            204, or 404 when it is not there (a SOFT delete: see CrateProvider)
+# `{id}` is the caller's own id, matched exactly. Arc uses its `storage_key` as that id, so nothing needs to be
+# remembered about Crate's own generated file id.
+
+CRATE_FOLDER = "arc"  # the folder in Crate's vault (it takes at most 3 levels, [A-Za-z0-9._-] only)
+_CRATE_LINK_TTL_SECONDS = 60  # a link made to read a file right now: used at once, so it need not live long
+
+
+class CrateError(OSError):
+    """Crate answered with an error, or could not be understood. An OSError, like a network failure, so the download
+    route's "storage temporarily unavailable" (503) answer covers it. A MISSING file is not this: it is reported
+    as FileNotFoundError, the way the other providers report it."""
+
+    def __init__(self, message: str, *, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+@dataclass(frozen=True)
+class CrateSettings:
+    """What a call to Crate needs, as the settings hold it NOW. Read on the event loop before a blocking call is
+    handed to a worker thread (the settings store must not be used by two threads at once: see the module note)."""
+
+    base_url: str
+    api_key: str
+    connect_timeout: int = 10
+    read_timeout: int = 60
+    redirect_over_mb: int = 0
+    redirect_always: bool = False
+
+    @classmethod
+    def read(cls, config: StorageConfig | None) -> CrateSettings:
+        """The settings for the Crate storage `config`."""
+        if config is None:
+            raise RuntimeError("a Crate call needs the storage it is for")
+        return cls._for_storage(config)
+
+    @classmethod
+    def _for_storage(cls, config: StorageConfig) -> CrateSettings:
+        if config.kind != "crate":
+            raise RuntimeError(f"storage {config.title!r} is a {config.kind} storage, not Crate")
+        base_url = (config.endpoint or "").strip().rstrip("/")
+        if not base_url:
+            raise RuntimeError(f"storage {config.title!r} has no endpoint set")
+        api_key = str(_secret_value(config.secret_ref) or "").strip()
+        if not api_key:
+            raise RuntimeError(
+                f"storage {config.title!r}: the secret {config.secret_ref!r} is not set - "
+                f"run: arc settings set {config.secret_ref or '<key>'} <value> --secret"
+            )
+        return cls(
+            base_url=base_url,
+            api_key=api_key,
+            connect_timeout=int(config.option("connect_timeout_seconds", 10)),
+            read_timeout=int(config.option("read_timeout_seconds", 60)),
+            redirect_over_mb=max(0, int(config.redirect_over_mb or 0)),
+            redirect_always=bool(config.redirect_always),
+        )
+
+
+def _form_filename(name: str | None, fallback: str) -> str:
+    """A file name that is safe inside a multipart header: the user's own name with path separators, quotes and
+    control characters replaced, no leading or trailing dots or spaces, cut to 255 characters. Falls back to
+    `fallback` (the storage key's last part) when nothing is left."""
+    replaced = "".join("_" if (ch in '"\\/' or ord(ch) < 32 or ord(ch) == 127) else ch for ch in (name or ""))
+    return replaced.strip().strip(".").strip()[:255] or fallback
+
+
+class _MultipartBody:
+    """A multipart/form-data request body read piece by piece: the head (the fields and the start of the file part),
+    then the file itself, then the closing boundary. The file is never held in memory, and the exact length is
+    known before the first byte is sent, so the request carries a Content-Length instead of being chunked."""
+
+    def __init__(self, fields: dict[str, str], filename: str, content: Any, size: int) -> None:
+        self.boundary = "arcCrate" + os.urandom(12).hex()
+        head = "".join(
+            f'--{self.boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'
+            for name, value in fields.items()
+        )
+        head += (
+            f'--{self.boundary}\r\nContent-Disposition: form-data; name="file"; filename="{filename}"\r\n'
+            "Content-Type: application/octet-stream\r\n\r\n"
+        )
+        self._parts: list[Any] = [head.encode(), content, f"\r\n--{self.boundary}--\r\n".encode()]
+        self.length = len(self._parts[0]) + size + len(self._parts[2])
+        self._index = 0
+
+    def _read_part(self, count: int) -> bytes:
+        part = self._parts[self._index]
+        if isinstance(part, bytes):
+            self._parts[self._index] = part[count:]  # what is left of the head or tail
+            return part[:count]
+        return part.read(count)
+
+    def read(self, count: int = -1) -> bytes:
+        count = 1024 * 1024 if count is None or count < 0 else count
+        while self._index < len(self._parts):
+            chunk = self._read_part(count)
+            if chunk:
+                return chunk
+            self._index += 1
+        return b""
+
+
+class CrateProvider:
+    """Files kept in a Crate server. Like the S3 provider, every file goes up PRIVATE, unconditionally:
+    `FilerFile.private` is an Arc-layer decision (enforced by the serve endpoint), and Arc reaches the bytes with a
+    short-lived link it asks Crate for - Crate's own permanent public URLs are never used.
+
+    Three things differ from S3 and local disk:
+
+      * DELETE IS SOFT in Crate: the file vanishes at once (and its id can be uploaded again), but its bytes stay on
+        Crate's disk for `purge.retention_days` (default 30) before Crate's own job removes them.
+      * Crate decides the content type itself, from the bytes. Arc keeps its own `content_type` in `FilerFile`.
+      * Crate keeps TWO names: the `id` (Arc's storage key: how Arc finds the file again) and the `name` (what the
+        browser saves a download as). Arc sends the user's original file name as the `name`, so a download that
+        goes straight from Crate keeps it.
+    """
+
+    def __init__(self) -> None:
+        import urllib3
+
+        # One pool for every call (it is safe to share between threads). Retries only where nothing has been sent
+        # yet (a failed connection): a request that reached Crate is never repeated behind the caller's back.
+        self._http = urllib3.PoolManager(
+            maxsize=16, retries=urllib3.Retry(total=2, connect=2, read=0, status=0, redirect=0)
+        )
+
+    # -- one HTTP call ---------------------------------------------------------------------------------------------
+
+    def _call(
+        self,
+        s: CrateSettings,
+        method: str,
+        path: str,
+        *,
+        headers: dict[str, str] | None = None,
+        body: Any = None,
+        key_needed: bool = True,
+        stream: bool = False,
+    ) -> Any:
+        import urllib3
+
+        sent = dict(headers or {})
+        if key_needed:
+            sent["Authorization"] = f"Bearer {s.api_key}"
+        return self._http.request(
+            method,
+            s.base_url + path,
+            headers=sent,
+            body=body,
+            preload_content=not stream,
+            decode_content=False,
+            timeout=urllib3.Timeout(connect=s.connect_timeout, read=s.read_timeout),
+        )
+
+    @staticmethod
+    def _problem(response: Any, what: str) -> CrateError:
+        """An error from Crate (`{"error": "..."}`), as an exception that says what failed and why."""
+        try:
+            detail = json.loads(response.data or b"{}").get("error", "")
+        except (ValueError, AttributeError):
+            detail = ""
+        return CrateError(f"Crate: {what} failed with status {response.status}: {detail}".rstrip(": "), status=response.status)
+
+    @staticmethod
+    def _id_path(key: str) -> str:
+        return quote(key, safe="")  # the id is matched exactly, slashes included: encode all of it
+
+    # -- upload ----------------------------------------------------------------------------------------------------
+
+    def _upload(self, s: CrateSettings, key: str, content: Any, size: int, filename: str | None = None) -> None:
+        # `id` is how Arc finds the file again (its storage key); `name` is only what the browser saves it as
+        body = _MultipartBody(
+            {"path": CRATE_FOLDER, "private": "1", "id": key},
+            _form_filename(filename, key.rsplit("/", 1)[-1]),
+            content,
+            size,
+        )
+        response = self._call(
+            s,
+            "POST",
+            "/v1/files",
+            headers={
+                "Content-Type": f"multipart/form-data; boundary={body.boundary}",
+                "Content-Length": str(body.length),
+            },
+            body=body,
+        )
+        if response.status != 201:
+            raise self._problem(response, f"upload of {key!r}")
+
+    async def save(self, key: str, content: bytes, *, content_type: str, config=None, filename=None) -> None:
+        s = CrateSettings.read(config)
+
+        def _do() -> None:
+            self._upload(s, key, io.BytesIO(content), len(content), filename)
+
+        await asyncio.to_thread(_do)
+
+    async def save_file(
+        self, key: str, source: Path, *, size: int, content_type: str, move: bool = False, config=None, filename=None
+    ) -> None:
+        """Upload the file at `source`, streamed from the disk (Crate never takes it over: `move` makes no
+        difference here). The length sent is the file's real length, not `size`."""
+        s = CrateSettings.read(config)
+
+        def _do() -> None:
+            with open(source, "rb") as handle:
+                self._upload(s, key, handle, os.fstat(handle.fileno()).st_size, filename)
+
+        await asyncio.to_thread(_do)
+
+    # -- links and reading -----------------------------------------------------------------------------------------
+
+    def _link(self, s: CrateSettings, key: str, *, ttl: int, disposition: str | None = None) -> str:
+        """A temporary link to the ORIGINAL bytes of `key`, as Crate wrote it (an address browsers can reach)."""
+        request: dict[str, Any] = {"original": True, "ttl_secs": ttl}
+        if disposition:
+            request["disposition"] = disposition
+        response = self._call(
+            s,
+            "POST",
+            f"/v1/files/link/{self._id_path(key)}",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps(request).encode(),
+        )
+        if response.status == 404:
+            raise FileNotFoundError(key)
+        if response.status != 200:
+            raise self._problem(response, f"making a link for {key!r}")
+        try:
+            return str(json.loads(response.data)["url"])
+        except (ValueError, KeyError, TypeError) as exc:
+            raise CrateError(f"Crate: the link answer for {key!r} was not understood", status=response.status) from exc
+
+    def _open(self, s: CrateSettings, key: str) -> Any:
+        """The open, unread download of `key`, fetched from the address ARC uses for Crate: the link names Crate's
+        public address, which this server may not be able to reach (or should not leave the host to reach)."""
+        url = urlsplit(self._link(s, key, ttl=_CRATE_LINK_TTL_SECONDS))
+        response = self._call(
+            s, "GET", url.path + (f"?{url.query}" if url.query else ""), key_needed=False, stream=True
+        )
+        if response.status == 200:
+            return response
+        response.drain_conn()
+        if response.status == 404:
+            raise FileNotFoundError(key)
+        raise CrateError(f"Crate: reading {key!r} failed with status {response.status}", status=response.status)
+
+    async def read(self, key: str, config=None) -> bytes:
+        s = CrateSettings.read(config)
+
+        def _do() -> bytes:
+            response = self._open(s, key)
+            try:
+                return response.read()
+            finally:
+                response.release_conn()
+
+        return await asyncio.to_thread(_do)
+
+    async def read_stream(self, key: str, chunk_size: int | None = None, config=None) -> AsyncIterator[bytes]:
+        chunk_size = chunk_size or stream_chunk_bytes()
+        s = CrateSettings.read(config)
+        response = await asyncio.to_thread(self._open, s, key)
+        try:
+            while True:
+                chunk = await asyncio.to_thread(response.read, chunk_size)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            await asyncio.to_thread(response.release_conn)
+
+    async def redirect_url(
+        self,
+        key: str,
+        size: int,
+        *,
+        content_type: str,
+        content_disposition: str,
+        expires: int = 300,
+        config=None,
+    ) -> str | None:
+        """A short-lived link that lets the BROWSER download from Crate itself, or None when the file should be sent
+        through this server instead (the same idea as `S3Provider.redirect_url`: a big file sent from here sits in
+        the worker). When the storage's `redirect_always` is on every download is sent to Crate; otherwise only a
+        file bigger than `redirect_over_mb` (0 = never). The address in the link is the one Crate was set up to
+        publish (its `public_base_url`), so it must be reachable by browsers. The browser saves the file under the
+        name Crate was given when it was uploaded: the user's own file name."""
+        s = CrateSettings.read(config)
+        if not s.redirect_always and (s.redirect_over_mb <= 0 or size <= s.redirect_over_mb * 1024 * 1024):
+            return None
+        shown = "inline" if content_disposition.lower().startswith("inline") else "attachment"
+        return await asyncio.to_thread(self._link, s, key, ttl=expires, disposition=shown)
+
+    # -- delete ----------------------------------------------------------------------------------------------------
+
+    async def delete(self, key: str, config=None) -> None:
+        s = CrateSettings.read(config)
+
+        def _do() -> None:
+            response = self._call(s, "DELETE", f"/v1/files/{self._id_path(key)}")
+            if response.status not in (204, 404):  # already gone is fine: deleting twice must not fail
+                raise self._problem(response, f"delete of {key!r}")
+
+        await asyncio.to_thread(_do)
+
+    async def check(self, config=None) -> str:
+        """Is Crate there, and does it accept this key? Reads only (a folder listing with the key). Not /healthz: a
+        production Nginx keeps that one for the server itself."""
+        s = CrateSettings.read(config)
+
+        def _do() -> str:
+            listing = self._call(s, "GET", f"/v1/files/list?path={CRATE_FOLDER}")
+            if listing.status == 401:
+                raise CrateError("Crate: the API key was refused (401)", status=401)
+            if listing.status not in (200, 404):  # 404: nothing uploaded yet, so the folder is not there
+                raise self._problem(listing, "the key check")
+            return f"{s.base_url} is up and accepts the API key"
+
+        return await asyncio.to_thread(_do)
+
+    async def link_or_copy(self, existing_key: str, new_key: str) -> None:
+        raise NotImplementedError("Crate has no copy: dedup is local-only, like S3")
+
+
+PROVIDERS: dict[str, StorageProvider] = {"local": LocalProvider(), "s3": S3Provider(), "crate": CrateProvider()}

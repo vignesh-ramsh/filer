@@ -40,6 +40,7 @@ from relay.resolvers import FieldResolver
 
 from . import clamd as _clamd
 from . import content_types as _content_types
+from . import quarantine as _quarantine
 from . import sniff as _sniff
 from . import uploads as _uploads
 
@@ -59,11 +60,6 @@ ORPHAN_GRACE_HOURS_KEY = "filer_orphan_grace_hours"
 DEFAULT_LINK_TTL_KEY = "filer_default_link_ttl_seconds"
 SIGNING_SECRET_KEY = "filer_signing_secret"
 URL_SIGNING_SCHEME_KEY = "filer_url_signing_scheme"
-S3_BUCKET_KEY = "filer_s3_bucket"
-S3_REGION_KEY = "filer_s3_region"
-S3_ENDPOINT_URL_KEY = "filer_s3_endpoint_url"
-S3_ACCESS_KEY_ID_KEY = "filer_s3_access_key_id"
-S3_SECRET_ACCESS_KEY_KEY = "filer_s3_secret_access_key"
 # The upload ROUTE's own outer ASGI body ceiling (gateway/router.py's
 # RouteEntry.max_body_bytes) — deliberately separate from
 # MAX_UPLOAD_BYTES_KEY above, which is the live-editable, per-file-content
@@ -188,8 +184,8 @@ class _BytesSource:
         """The first `count` bytes."""
         return self.content[:count]
 
-    async def put(self, provider: Any, key: str, content_type: str) -> None:
-        await provider.save(key, self.content, content_type=content_type)
+    async def put(self, provider: Any, key: str, content_type: str, filename: str | None = None) -> None:
+        await provider.save(key, self.content, content_type=content_type, filename=filename)
 
 
 @dataclass
@@ -205,8 +201,10 @@ class _FileSource:
         with open(self.path, "rb") as handle:
             return handle.read(count)
 
-    async def put(self, provider: Any, key: str, content_type: str) -> None:
-        await provider.save_file(key, self.path, size=self.size, content_type=content_type, move=self.move)
+    async def put(self, provider: Any, key: str, content_type: str, filename: str | None = None) -> None:
+        await provider.save_file(
+            key, self.path, size=self.size, content_type=content_type, move=self.move, filename=filename
+        )
 
 
 def _measure(path: Path) -> tuple[int, str]:
@@ -480,11 +478,10 @@ class FilerProvider:
         path: str | None,
         by: str | None,
     ) -> dict:
-        from filer.providers import PROVIDERS
+        from filer import storages as _storages
 
         storage = storage or self.default_storage()
-        if storage not in PROVIDERS:
-            arc.relay.throw(f"unknown storage provider '{storage}'", code="unknown_storage")
+        provider = await _storages.upload_target(storage)  # refuses an unknown storage, or one not taking uploads
 
         self.require_visibility_allowed(private=private)  # the one place every way of storing a file passes
         problem = _content_types.problem(content_type, self.allowed_content_types())
@@ -506,8 +503,13 @@ class FilerProvider:
         ext = _EXTENSION_FOR.get(content_type, ".bin")
         storage_key = f"{visibility_dir}/{normalized_path}/{file_id}{ext}"
         scanning = self.scan_enabled(private=private)  # read once, here, on the event loop
+        # A file for a remote storage is scanned BEFORE it is sent there: it waits in quarantine on this server, and
+        # only a verdict that lets it be served (clean, or not scanned) moves it on. One too big to scan (or with
+        # scanning off) has nothing to wait for and goes straight to its storage.
+        cap = self.scan_max_bytes()
+        hold = provider.kind != "local" and scanning and not (cap and size > cap)
+        skip_scan = provider.kind != "local" and scanning and bool(cap and size > cap)
 
-        provider = PROVIDERS[storage]
         dedup_source = await self._dedup_source(checksum) if storage == "local" else None
 
         row = await arc.relay.save(
@@ -534,9 +536,12 @@ class FilerProvider:
                     final_status = self._inherit_status(dedup_source["status"], private=private)
                 except OSError:
                     final_status = None
-            if final_status is None:
-                await source.put(provider, storage_key, content_type)
-                final_status = "pending" if scanning else "skipped"
+            if final_status is None and hold:
+                await _quarantine.hold(source, storage_key, content_type, filename)
+                final_status = "pending"
+            elif final_status is None:
+                await source.put(provider, storage_key, content_type, filename)
+                final_status = "pending" if scanning and not skip_scan else "skipped"
             row = await arc.relay.save("filerfile", {"id": row["id"], "status": final_status}, by=by)
         except BaseException:
             # Shielded: a cancelled request (the client went away while the file was being stored) must still
@@ -553,6 +558,7 @@ class FilerProvider:
         (tasks/uploads.py: a row stuck in `uploading`), and logged."""
         try:
             await provider.delete(storage_key)
+            await _quarantine.drop(storage_key)
         except Exception:  # noqa: BLE001 - best effort; the janitor repeats it
             _logger.warning("could not remove %s after a failed upload", storage_key, exc_info=True)
         try:
@@ -877,7 +883,7 @@ async def _decide(row_id: Any, status: str) -> bool:
 
 
 async def _scan(filerfile_id: str) -> None:
-    """The scan job for one file: stream it from storage to ClamAV and record the verdict.
+    """The scan job for one file: stream it to ClamAV and record the verdict.
 
     A file is downloadable only once its status is `clean` or `skipped` (the serve endpoint says 404 to anything
     else), so a file nobody has scanned is never served as clean:
@@ -888,40 +894,96 @@ async def _scan(filerfile_id: str) -> None:
       * clamd cannot be reached, or answers with an error -> the file stays `pending` and this job ends quietly:
         `rescan_pending_files` (tasks/uploads.py) offers it again every few minutes until clamd is back, and the
         admin's antivirus status shows the backlog;
-      * its bytes are missing from storage -> the record is marked `deleted`.
-    Already-decided files (a duplicate job, a rescan) are left alone."""
-    from filer.providers import PROVIDERS
+      * its bytes are missing -> the record is marked `deleted`.
+    Already-decided files (a duplicate job, a rescan) are left alone.
+
+    A file for a REMOTE storage is waiting in quarantine on this server (filer/quarantine.py): it is scanned there,
+    and only a verdict that lets it be served sends it on to its storage (`_release`). An infected one is removed
+    and never leaves the server. If sending it fails it stays `pending` and the next rescan tries again."""
+    from filer import storages as _storages
+    from filer.providers import stream_chunk_bytes
 
     row = await arc.relay.get(
-        "filerfile", filerfile_id, ["id", "file_id", "private", "storage", "storage_key", "size_bytes", "status"]
+        "filerfile",
+        filerfile_id,
+        ["id", "file_id", "private", "storage", "storage_key", "size_bytes", "status", "original_filename", "content_type"],
     )
     if row is None or row["status"] != "pending":
         return
+    try:
+        stored = await _storages.provider(row["storage"])
+    except _storages.UnknownStorage:
+        _logger.warning("%s is in storage '%s', which no longer exists: left pending", row["file_id"], row["storage"])
+        return
+    held = await _quarantine.path_of(row["storage_key"]) if stored.kind != "local" else None
     filer = arc.filer
+
+    async def decide(verdict: str) -> None:
+        """Record the verdict; for a held file, first send it on (or drop it, if infected)."""
+        if held is None or verdict == "deleted":
+            await _decide(row["id"], verdict)
+            if held is not None:
+                await _quarantine.drop(row["storage_key"])
+            return
+        if verdict == "infected":
+            if await _decide(row["id"], "infected"):
+                await _quarantine.drop(row["storage_key"])  # it never reaches its storage
+            return
+        await _release(row, stored, held, verdict)
+
     if not filer.scan_enabled(private=row["private"]):
-        await _decide(row["id"], "skipped")
+        await decide("skipped")
         return
     cap = filer.scan_max_bytes()
     if cap and row["size_bytes"] > cap:
         _logger.info("%s is %d bytes, over the scan limit of %d: marked skipped, not scanned", row["file_id"], row["size_bytes"], cap)
-        await _decide(row["id"], "skipped")
+        await decide("skipped")
         return
 
     socket_path, timeout = filer.clamav_socket(), filer.scan_timeout_seconds()  # settings: read on the loop
+    source = _quarantine.chunks(held, stream_chunk_bytes()) if held is not None else stored.read_stream(row["storage_key"])
     try:
-        result = await _clamd.scan_stream(socket_path, PROVIDERS[row["storage"]].read_stream(row["storage_key"]), timeout=timeout)
+        result = await _clamd.scan_stream(socket_path, source, timeout=timeout)
     except FileNotFoundError:
         _logger.warning("%s is missing from %s storage: its record is marked deleted", row["file_id"], row["storage"])
-        await _decide(row["id"], "deleted")
+        await decide("deleted")
         return
     except _clamd.ClamdError as exc:
         _logger.warning("scan of %s deferred, it stays pending: %s", row["file_id"], exc)
         return
     if result.verdict == "too_large":
         _logger.info("clamd refused %s as over its stream limit: marked skipped, not scanned", row["file_id"])
-        await _decide(row["id"], "skipped")
+        await decide("skipped")
         return
-    await _decide(row["id"], "infected" if result.infected else "clean")
+    await decide("infected" if result.infected else "clean")
+
+
+async def _release(row: dict, stored: Any, held: Any, verdict: str) -> None:
+    """Send a quarantined file that may be served (`clean` or `skipped`) on to its storage, then record the verdict.
+
+    The row is claimed first (`pending` -> `uploading`, which only one job can win), so two jobs never send the same
+    file; the claim is given back if sending fails, so the next rescan tries again, and the held file stays."""
+    claimed = await arc.relay.sql(
+        'UPDATE "filerfile" SET status = $1 WHERE id = $2 AND status = $3 RETURNING id', "uploading", row["id"], "pending"
+    )
+    if not claimed:
+        return  # another job has it, or it was deleted meanwhile
+    try:
+        await stored.save_file(
+            row["storage_key"],
+            held,
+            size=row["size_bytes"],
+            content_type=row["content_type"],
+            filename=row["original_filename"],
+        )
+    except Exception:  # noqa: BLE001 - whatever stopped it, the file stays in quarantine and goes back to pending
+        _logger.warning("could not send %s to storage '%s': it stays pending", row["file_id"], row["storage"], exc_info=True)
+        await arc.relay.sql(
+            'UPDATE "filerfile" SET status = $1 WHERE id = $2 AND status = $3', "pending", row["id"], "uploading"
+        )
+        return
+    await arc.relay.sql('UPDATE "filerfile" SET status = $1 WHERE id = $2 AND status = $3', verdict, row["id"], "uploading")
+    await _quarantine.drop(row["storage_key"])
 
 
 async def _clamd_scan(content: bytes) -> bool:
@@ -1023,8 +1085,9 @@ def register(kernel: Any) -> None:
     )
     kernel.settings.declare(
         DEFAULT_STORAGE_KEY, default=DEFAULT_STORAGE,
-        doc="Where uploaded files are kept: `local` (a folder on this server) or `s3` (an Amazon S3 bucket or a "
-        "service that works like it). For `s3` you must also set the bucket name and the access keys.",
+        doc="Where uploaded files are kept: `local` (a folder on this server), `s3` (an Amazon S3 bucket or a "
+        "service that works like it) or `crate` (a Crate file server). Or the title of a storage made on the Files, "
+        "Storage page (for example `contracts-vault`).",
     )
     kernel.settings.declare(
         ALLOWED_CONTENT_TYPES_KEY,
@@ -1111,29 +1174,6 @@ def register(kernel: Any) -> None:
     )
     _ensure_signing_secret(kernel)
     kernel.settings.declare(
-        S3_BUCKET_KEY,
-        doc="The name of the S3 bucket where files are stored. Required when `filer_default_storage` is `s3`.",
-    )
-    kernel.settings.declare(
-        S3_REGION_KEY,
-        doc="The region of your S3 bucket, for example `ap-south-1`.",
-    )
-    kernel.settings.declare(
-        S3_ENDPOINT_URL_KEY,
-        doc="The web address of an S3-compatible service that is not Amazon, for example MinIO or DigitalOcean "
-        "Spaces. Leave it empty to use Amazon S3.",
-    )
-    kernel.settings.declare(
-        S3_ACCESS_KEY_ID_KEY, secret=True,
-        doc="The access key ID of your S3 account, the 'user name' half of the S3 login. Needed only when files "
-        "are stored in S3 or a service that works like it.",
-    )
-    kernel.settings.declare(
-        S3_SECRET_ACCESS_KEY_KEY, secret=True,
-        doc="The secret access key of your S3 account, the 'password' half of the S3 login. It goes with the "
-        "access key ID. Needed only when files are stored in S3 or a service that works like it.",
-    )
-    kernel.settings.declare(
         MAX_REQUEST_BODY_BYTES_KEY,
         type=int,
         default=DEFAULT_MAX_REQUEST_BODY_BYTES,
@@ -1195,7 +1235,7 @@ def register(kernel: Any) -> None:
     kernel.settings.declare(
         "filer_s3_checksum_mode", default="auto",
         doc="Whether ARC adds extra integrity checksums to S3 requests. `auto` (default): yes for Amazon S3, no when "
-        "`filer_s3_endpoint_url` is set, because many S3-compatible services reject them. `when_supported` forces "
+        "the storage has an endpoint (not Amazon), because many S3-compatible services reject them. `when_supported` forces "
         "them on, `when_required` forces them off.",
     )
     kernel.settings.declare(
@@ -1221,21 +1261,6 @@ def register(kernel: Any) -> None:
     kernel.settings.declare(
         "filer_s3_upload_concurrency", type=int, default=4,
         doc="How many parts of one big S3 upload are sent at the same time (default 4, up to 32).",
-    )
-    kernel.settings.declare(
-        "filer_s3_redirect_over_mb", type=int, default=32,
-        doc="Downloads of files bigger than this many megabytes (default 32; 0 means never) are not sent through "
-        "ARC: the browser is sent to S3 with a link that works for 5 minutes, and downloads straight from there. "
-        "This keeps a big download from using memory on the server. Smaller files, and images and PDFs that are "
-        "shown inside a page, are still sent by ARC. For a service other than Amazon S3 this only happens when "
-        "`filer_s3_public_endpoint_url` is set.",
-    )
-    kernel.settings.declare(
-        "filer_s3_public_endpoint_url", default="",
-        doc="The address browsers use to reach your S3-compatible service, when it differs from "
-        "`filer_s3_endpoint_url` (which is what ARC itself uses, often an internal address such as "
-        "`http://minio:9000`). Needed for big downloads to be sent straight from the service; leave it empty for "
-        "Amazon S3 itself.",
     )
     kernel.settings.declare(
         "filer_s3_connect_timeout_seconds", type=int, default=10,
@@ -1277,6 +1302,12 @@ def register(kernel: Any) -> None:
             f"({max_upload} bytes), so an upload near the file limit is refused as too big as a request. Raise "
             f"{MAX_UPLOAD_REQUEST_BYTES_KEY} to at least {max_upload + REQUEST_OVERHEAD_BYTES}."
         )
+    if kernel.has("gateway"):
+        # A storage set to "always redirect" sends images and PDFs straight to the browser: the page policy has to
+        # allow that storage's address (images, frames, media), and only that.
+        from filer import storages as _storages
+
+        kernel.get("gateway").add_csp_extra(_storages.csp_sources)
     kernel.export(CAPABILITY, provider, requires=["pgdb", "relay"], optional_requires=["gateway"])
 
     # FILE/MULTIFILE discovery (docs §4) — sweep everything already

@@ -41,19 +41,29 @@ async def sweep_upload_spool() -> None:
 
 @arc.relay.task(queue="default", cron="*/15 * * * *")
 async def reap_stale_uploads() -> None:
-    from filer.providers import PROVIDERS
+    from filer import quarantine, storages
 
     cutoff = arc.tz.ago(minutes=arc.filer.upload_stale_minutes())
     rows = await arc.relay.sql(
-        'SELECT id, storage, storage_key FROM "filerfile" WHERE status = $1 AND updated_at < $2 '
+        'SELECT id, storage, storage_key, size_bytes FROM "filerfile" WHERE status = $1 AND updated_at < $2 '
         "ORDER BY updated_at LIMIT $3",
         "uploading",
         cutoff,
         _BATCH,
     )
     for row in rows:
+        # A file waiting in quarantine whose send-on was cut short by a crash is whole and safe there: give it
+        # back to the scan instead of throwing it away.
+        held = await quarantine.path_of(row["storage_key"])
+        if held is not None and held.stat().st_size == row["size_bytes"]:
+            await arc.relay.sql(
+                'UPDATE "filerfile" SET status = $1 WHERE id = $2 AND status = $3', "pending", row["id"], "uploading"
+            )
+            _logger.warning("the upload %s was cut short while being sent on: back to pending", row["storage_key"])
+            continue
         try:
-            await PROVIDERS[row["storage"]].delete(row["storage_key"])
+            await (await storages.provider(row["storage"])).delete(row["storage_key"])
+            await quarantine.drop(row["storage_key"])
         except Exception:  # noqa: BLE001 - leave the row for the next run rather than lose track of the object
             _logger.warning(
                 "could not remove the object of abandoned upload %s",

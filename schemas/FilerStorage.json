@@ -1,0 +1,18 @@
+{
+  "system": false,
+  "audit": true,
+  "fields": [
+    {"id": "AA01", "name": "title", "type": "STRING", "length": 40, "required": true, "unique": true},
+    {"id": "AA02", "name": "kind", "type": "STRING", "length": 16, "required": true},
+    {"id": "AA03", "name": "endpoint", "type": "STRING", "length": 500},
+    {"id": "AA04", "name": "bucket", "type": "STRING", "length": 255},
+    {"id": "AA05", "name": "region", "type": "STRING", "length": 64},
+    {"id": "AA06", "name": "key_id_ref", "type": "STRING", "length": 255},
+    {"id": "AA07", "name": "secret_ref", "type": "STRING", "length": 255},
+    {"id": "AA08", "name": "redirect_always", "type": "BOOLEAN", "required": true, "default": false},
+    {"id": "AA09", "name": "redirect_over_mb", "type": "INT", "required": true, "default": 0},
+    {"id": "AA10", "name": "uploads_enabled", "type": "BOOLEAN", "required": true, "default": true},
+    {"id": "AB01", "name": "options", "type": "JSON"}
+  ],
+  "index": [{"key": "idx_filerstorage_kind", "fields": ["kind"]}]
+}

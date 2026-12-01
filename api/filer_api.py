@@ -136,7 +136,7 @@ async def file_upload(
     are checked before the first byte is read; the content type, the file size and the time the upload takes are
     all checked while it streams, so a refused upload stops early.
 
-    Query parameters: `storage` (`local` or `s3`; default `filer_default_storage`), `private` (default true),
+    Query parameters: `storage` (the title of a storage, e.g. `local` or `contracts-vault`; default `filer_default_storage`), `private` (default true),
     `path` (the folder to file it under). Returns `file_id`, `status`, `private` and `path`; the file is
     downloadable once its status is `clean` or `skipped`."""
     identity = _require_identity(identity)
@@ -171,7 +171,7 @@ async def file_upload(
 
 @arc.relay.whitelist(methods=["GET"], roles=["Guest"], path="/files/{file_id}")
 async def serve_file(file_id: str, exp: int | str | None = None, sig: str | None = None) -> Any:
-    from filer.providers import PROVIDERS
+    from filer import storages
     from filer.tokens import verify
     from gateway.request import FileResponse, Response, StreamResponse
 
@@ -207,7 +207,15 @@ async def serve_file(file_id: str, exp: int | str | None = None, sig: str | None
         ):
             arc.relay.throw("forbidden", status=403, code="forbidden")
 
-    provider = PROVIDERS[row["storage"]]
+    try:
+        provider = await storages.provider(row["storage"])
+    except storages.UnknownStorage:
+        _logger.warning("file %s is in storage '%s', which no longer exists", file_id, row["storage"])
+        return Response(
+            content={"error": "file storage temporarily unavailable", "code": "storage_unavailable"},
+            status_code=503,
+            headers={"Retry-After": "30", "Cache-Control": "no-store"},
+        )
     inline = row["content_type"] in _INLINE_ALLOWLIST
     disposition = "inline" if inline else _content_disposition(row["original_filename"])
     headers = {"Content-Disposition": disposition}
@@ -221,18 +229,19 @@ async def serve_file(file_id: str, exp: int | str | None = None, sig: str | None
         # all, so it keeps the stricter DENY default — framing doesn't
         # matter for a download, and there's no reason to relax it there.
         headers["X-Frame-Options"] = "SAMEORIGIN"
-    if row["storage"] == "local":
+    if provider.kind == "local":
         # The SERVER sends the file (ASGI pathsend), at the pace the client reads it. Sending it as chunks from
         # here does not slow down for a slow client: the server queues them all, so a 1 GiB download held about
         # 1 GiB in the worker (docs/audit-logic-performance.md P3).
         return FileResponse(
             path=provider.path_of(row["storage_key"]), media_type=row["content_type"], headers=headers
         )
-    if row["storage"] == "s3" and not inline:
-        # A big file to be DOWNLOADED goes straight from S3 to the browser: sent from here it would sit in the worker
-        # (granian queues every chunk whatever the client's pace). Not for inline types: an image or PDF shown in
-        # this app's own <img>/<iframe> must come from this origin (the CSP's default-src 'self' blocks a redirect
-        # to S3 there), so those keep streaming. See S3Provider.redirect_url for when the answer is None.
+    if provider.kind != "local" and (not inline or provider.redirect_inline):
+        # A file goes straight from its storage to the browser: sent from here it would sit in the worker (granian
+        # queues every chunk whatever the client's pace). An image or PDF shown in this app's own <img>/<iframe>
+        # is only redirected by a storage set to "always redirect": the page's Content-Security-Policy then names
+        # that storage's address (filer.storages.csp_sources), which a redirect to it needs. Other inline files keep
+        # streaming from here. See S3Provider.redirect_url for when the answer is None.
         link = await provider.redirect_url(
             row["storage_key"], row["size_bytes"], content_type=row["content_type"], content_disposition=disposition
         )
