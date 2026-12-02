@@ -33,3 +33,10 @@ async def purge_deleted_files() -> None:
         await (await storages.provider(row["storage"])).delete(row["storage_key"])
         await quarantine.drop(row["storage_key"])  # a file deleted while still waiting to be scanned
         await arc.relay.sql('DELETE FROM "filerfile" WHERE id = $1', row["id"])
+
+
+@arc.relay.task(queue="default", cron="30 4 * * *")
+async def purge_used_links() -> None:
+    """Forget the use of one-time links that have expired: an expired link is refused before its use is looked at,
+    so the record is no longer needed."""
+    await arc.relay.sql('DELETE FROM "filerlinkuse" WHERE expires_at < $1', arc.tz.ago(hours=1))

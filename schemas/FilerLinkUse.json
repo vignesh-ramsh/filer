@@ -1,0 +1,10 @@
+{
+  "system": false,
+  "audit": false,
+  "fields": [
+    {"id": "AA01", "name": "nonce", "type": "STRING", "length": 32, "required": true, "unique": true},
+    {"id": "AA02", "name": "client", "type": "STRING", "length": 64, "required": true},
+    {"id": "AA03", "name": "expires_at", "type": "DATETIME", "required": true}
+  ],
+  "index": [{"key": "idx_filerlinkuse_expires_at", "fields": ["expires_at"]}]
+}

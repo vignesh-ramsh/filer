@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 import logging
 import re
 import secrets
@@ -58,6 +59,10 @@ CLAMAV_SOCKET_KEY = "filer_clamav_socket"
 PURGE_AFTER_DAYS_KEY = "filer_purge_after_days"
 ORPHAN_GRACE_HOURS_KEY = "filer_orphan_grace_hours"
 DEFAULT_LINK_TTL_KEY = "filer_default_link_ttl_seconds"
+PUBLIC_URL_KEY = "filer_public_url"
+LINKS_ONE_TIME_KEY = "filer_links_one_time"
+ONE_TIME_MODE_KEY = "filer_one_time_mode"
+ONE_TIME_MODES = frozenset({"bound", "strict"})
 SIGNING_SECRET_KEY = "filer_signing_secret"
 URL_SIGNING_SCHEME_KEY = "filer_url_signing_scheme"
 # The upload ROUTE's own outer ASGI body ceiling (gateway/router.py's
@@ -103,6 +108,11 @@ DEFAULT_UPLOAD_STALE_MINUTES = 60
 SCAN_RETRY_AFTER_MINUTES = 5  # a pending file whose scan did not finish is picked up again after this long
 
 _logger = logging.getLogger("arc.filer")
+
+
+def one_time_subject(file_id: str, nonce: str) -> str:
+    """What the signature of a one-time link covers: the file and the link's own random id."""
+    return f"/files/{file_id}?ot={nonce}"
 
 # Explicit allowlist only — content types NOT in this map get ".bin" and
 # are always forced to download (never rendered inline), regardless of
@@ -611,7 +621,7 @@ class FilerProvider:
     async def get_file(self, file_id: str) -> dict | None:
         return await arc.relay.get("filerfile", {"file_id": file_id}, arc.relay.all_columns("filerfile"))
 
-    def _url_for(self, row: dict, ttl_seconds: int | None = None) -> str:
+    def _url_for(self, row: dict, ttl_seconds: int | None = None, *, one_time: bool = False) -> str:
         from filer.tokens import sign
 
         uri = f"/files/{row['file_id']}"
@@ -619,16 +629,109 @@ class FilerProvider:
             return uri
         ttl = ttl_seconds or self.default_link_ttl_seconds()
         expires = int(time.time()) + ttl
-        sig = sign(uri, expires, self._signing_secret(), scheme=self.url_signing_scheme())
-        return f"{uri}?exp={expires}&sig={sig}"
+        scheme = self.url_signing_scheme()
+        if not one_time:
+            sig = sign(uri, expires, self._signing_secret(), scheme=scheme)
+            return f"{uri}?exp={expires}&sig={sig}"
+        # A one-time link carries a random id (`ot`) that the signature covers, so it can't be removed, swapped
+        # or added to another link. ARC records the first use of that id (`claim_one_time`).
+        nonce = secrets.token_hex(12)
+        sig = sign(one_time_subject(row["file_id"], nonce), expires, self._signing_secret(), scheme=scheme)
+        return f"{uri}?exp={expires}&sig={sig}&ot={nonce}"
 
-    async def sign_url(self, file_id: str, *, ttl_seconds: int | None = None) -> str:
+    def links_one_time_default(self) -> bool:
+        """Whether a private link made by `sign_url` is one-time unless the caller says otherwise."""
+        return bool(arc.settings.get(LINKS_ONE_TIME_KEY))
+
+    def one_time_mode(self) -> str:
+        """`bound` (the first client to open a one-time link may open it again until it expires, so a video can seek
+        and resume) or `strict` (the link answers exactly one request)."""
+        mode = str(arc.settings.get(ONE_TIME_MODE_KEY) or "bound").strip().lower()
+        if mode not in ONE_TIME_MODES:
+            raise RuntimeError(f"{ONE_TIME_MODE_KEY} is {mode!r}: it must be one of {sorted(ONE_TIME_MODES)}")
+        return mode
+
+    async def claim_one_time(self, nonce: str, client: str, expires: int) -> bool:
+        """Use up a one-time link. True for the first request to present `nonce`, recorded together with who made it
+        (`client`). Later requests get True only in `bound` mode and only from that same client. Atomic: of two
+        requests arriving together, exactly one is first. Committed at once, so a failure afterwards does not undo it."""
+        from datetime import UTC, datetime
+
+        first = await arc.relay.sql_one(
+            'INSERT INTO "filerlinkuse" (nonce, client, expires_at) VALUES ($1, $2, $3) '
+            "ON CONFLICT (nonce) DO NOTHING RETURNING nonce",
+            nonce,
+            client,
+            datetime.fromtimestamp(expires, tz=UTC),
+            new_transaction=True,
+        )
+        if first is not None:
+            return True
+        if self.one_time_mode() == "strict":
+            return False
+        earlier = await arc.relay.sql_one('SELECT client FROM "filerlinkuse" WHERE nonce = $1', nonce)
+        return earlier is not None and hmac.compare_digest(earlier["client"], client)
+
+    def public_url(self) -> str:
+        """This site's own address (`https://arc.example.com`), for a link that leaves the site. The `filer_public_url`
+        setting, else the authn plugin's `authn_public_url`, else "" (links stay relative to the site)."""
+        configured = str(arc.settings.get(PUBLIC_URL_KEY) or "").strip()
+        if configured:
+            return configured.rstrip("/")
+        authn = getattr(arc, "authn", None)
+        return str((authn.public_url() if authn is not None else "") or "").rstrip("/")
+
+    async def sign_url(
+        self,
+        file_id: str,
+        *,
+        ttl_seconds: int | None = None,
+        one_time: bool | None = None,
+        storage_link: bool = False,
+        disposition: str = "inline",
+    ) -> str:
+        """The URL a client opens to get this file: a full address, ready to hand out. It is ALWAYS this site's own
+        link (`<public url>/files/<id>?exp=..&sig=..`); ARC checks it and, for a storage that serves downloads
+        itself (S3, Crate), sends the browser on to the storage with a 302, so ARC carries no bytes. A PUBLIC file's
+        link is the plain `<public url>/files/<id>`: permanent, never one-time.
+
+        * `one_time=True` makes a private link that works for one client only: the first to open it uses it up
+          (`filer_one_time_mode`: `bound` lets that same client open it again until it expires, so a video can seek
+          and resume; `strict` answers exactly one request). Later requests, or another client, get 410. Default:
+          the `filer_links_one_time` setting. Not served by nginx's own `secure_link` check, which can't keep state:
+          these links must reach ARC.
+        * `storage_link=True` instead returns the storage's own temporary link, skipping ARC (and its checks, and
+          one-time use) when the file's storage redirects. `disposition` (`inline` or `attachment`) applies to it.
+
+        The address comes from `filer_public_url`, else `authn_public_url`; with neither set the link is relative to
+        the site (`/files/...`). Not found (404) for a file that does not exist or can't be served yet (still being
+        scanned, infected, deleted)."""
         row = await arc.relay.get(
             "filerfile", {"file_id": file_id}, arc.relay.all_columns("filerfile")
         )
         if row is None or row["status"] not in ("clean", "skipped"):
             arc.relay.throw("file not found", status=404, code="not_found")
-        return self._url_for(row, ttl_seconds)
+        ttl = ttl_seconds or self.default_link_ttl_seconds()
+
+        from filer import storages as _storages
+
+        if storage_link and row["private"] and row["storage"] != _storages.LOCAL:
+            try:
+                storage = await _storages.provider(row["storage"])
+            except _storages.UnknownStorage:
+                storage = None
+            if storage is not None:
+                link = await storage.redirect_url(
+                    row["storage_key"],
+                    row["size_bytes"],
+                    content_type=row["content_type"],
+                    content_disposition=disposition,
+                    expires=ttl,
+                )
+                if link:
+                    return link
+        once = self.links_one_time_default() if one_time is None else one_time
+        return f"{self.public_url()}{self._url_for(row, ttl, one_time=once)}"
 
     async def attach_urls(self, rows: list[dict], *, table: str) -> list[dict]:
         """One batch `filerfile` query regardless of row/file count, then
@@ -1159,6 +1262,26 @@ def register(kernel: Any) -> None:
         type=int,
         default=DEFAULT_LINK_TTL_SECONDS,
         doc="How many seconds a download link made by the file manager works before it expires.",
+    )
+    kernel.settings.declare(
+        PUBLIC_URL_KEY,
+        default="",
+        doc="This site's public address (`https://arc.example.com`), put in front of a download link that has to work "
+        "outside the site, as `arc.filer.sign_url()` makes. If empty, `authn_public_url` is used; with neither, the "
+        "link is relative to the site (`/files/...`).",
+    )
+    kernel.settings.declare(
+        LINKS_ONE_TIME_KEY,
+        type=bool,
+        default=False,
+        doc="Whether a private download link made by `arc.filer.sign_url()` works for one client only, unless the "
+        "caller asks otherwise. The first client to open it uses it up; see `filer_one_time_mode`.",
+    )
+    kernel.settings.declare(
+        ONE_TIME_MODE_KEY,
+        default="bound",
+        doc="How a one-time link is used up: `bound` (the first client to open it may open it again until it "
+        "expires, so a video can seek and resume) or `strict` (it answers exactly one request).",
     )
     kernel.settings.declare(
         URL_SIGNING_SCHEME_KEY,

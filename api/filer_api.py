@@ -169,9 +169,26 @@ async def file_upload(
     }
 
 
+async def _use_up_one_time_link(request, nonce: str, expires: int) -> bool:
+    """Record the first use of a one-time link by this client (its address and browser). False when it was already
+    used and this request is not allowed to repeat it (see `FilerProvider.claim_one_time`)."""
+    import hashlib
+
+    ip = getattr(request, "client_ip", None) or ""
+    agent = (getattr(request, "headers", None) or {}).get("user-agent", "")
+    client = hashlib.sha256(f"{ip}|{agent}".encode()).hexdigest()
+    return await arc.filer.claim_one_time(nonce, client, expires)
+
+
 @arc.relay.whitelist(methods=["GET"], roles=["Guest"], path="/files/{file_id}")
-async def serve_file(file_id: str, exp: int | str | None = None, sig: str | None = None) -> Any:
-    from filer import storages
+async def serve_file(
+    file_id: str,
+    request=None,
+    exp: int | str | None = None,
+    sig: str | None = None,
+    ot: str | None = None,
+) -> Any:
+    from filer import one_time_subject, storages
     from filer.tokens import verify
     from gateway.request import FileResponse, Response, StreamResponse
 
@@ -194,11 +211,16 @@ async def serve_file(file_id: str, exp: int | str | None = None, sig: str | None
             exp_int = int(exp) if exp is not None else None
         except (TypeError, ValueError):
             exp_int = None
+        # A one-time link (`ot`) was signed over the file AND its own random id, so the id can't be added to
+        # another link or taken off this one.
+        if ot is not None and not re.fullmatch(r"[0-9a-f]{24}", ot):
+            arc.relay.throw("forbidden", status=403, code="forbidden")
+        subject = f"/files/{file_id}" if ot is None else one_time_subject(file_id, ot)
         if not (
             exp_int is not None
             and sig
             and verify(
-                f"/files/{file_id}",
+                subject,
                 exp_int,
                 sig,
                 arc.filer._signing_secret(),
@@ -206,6 +228,10 @@ async def serve_file(file_id: str, exp: int | str | None = None, sig: str | None
             )
         ):
             arc.relay.throw("forbidden", status=403, code="forbidden")
+        if ot is not None and not await _use_up_one_time_link(request, ot, exp_int):
+            arc.relay.throw(
+                "this link has already been used", status=410, code="link_used"
+            )
 
     try:
         provider = await storages.provider(row["storage"])
