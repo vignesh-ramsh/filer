@@ -110,6 +110,10 @@ SCAN_RETRY_AFTER_MINUTES = 5  # a pending file whose scan did not finish is pick
 _logger = logging.getLogger("arc.filer")
 
 
+def _log_redis_failure(exc: Exception) -> None:
+    _logger.warning("one-time link: Redis did not answer (%s: %s)", type(exc).__name__, exc)
+
+
 def one_time_subject(file_id: str, nonce: str) -> str:
     """What the signature of a one-time link covers: the file and the link's own random id."""
     return f"/files/{file_id}?ot={nonce}"
@@ -651,26 +655,47 @@ class FilerProvider:
             raise RuntimeError(f"{ONE_TIME_MODE_KEY} is {mode!r}: it must be one of {sorted(ONE_TIME_MODES)}")
         return mode
 
-    async def claim_one_time(self, nonce: str, client: str, expires: int) -> bool:
-        """Use up a one-time link. True for the first request to present `nonce`, recorded together with who made it
-        (`client`). Later requests get True only in `bound` mode and only from that same client. Atomic: of two
-        requests arriving together, exactly one is first. Committed at once, so a failure afterwards does not undo it."""
-        from datetime import UTC, datetime
+    def _redix_for_one_time(self) -> Any:
+        """The redix plugin's client, or a 503 that says one-time links need it. One-time links are only ever made
+        or accepted when their use can be recorded; without Redis they are refused, never served as ordinary links."""
+        redix = getattr(arc, "redix", None)
+        if redix is None or not redix.is_open:
+            arc.relay.throw(
+                "one-time links need Redis (the redix plugin), which is not available",
+                status=503,
+                code="one_time_unavailable",
+            )
+        return redix
 
-        first = await arc.relay.sql_one(
-            'INSERT INTO "filerlinkuse" (nonce, client, expires_at) VALUES ($1, $2, $3) '
-            "ON CONFLICT (nonce) DO NOTHING RETURNING nonce",
-            nonce,
-            client,
-            datetime.fromtimestamp(expires, tz=UTC),
-            new_transaction=True,
-        )
-        if first is not None:
-            return True
-        if self.one_time_mode() == "strict":
+    async def claim_one_time(self, nonce: str, client: str, expires: int) -> bool:
+        """Use up a one-time link. True for the first request to present `nonce`, recorded in Redis together with who
+        made it (`client`) and kept until the link expires (Redis removes it by itself). Later requests get True only
+        in `bound` mode and only from that same client. Atomic: `SET ... NX` lets exactly one of two simultaneous
+        requests be first. If Redis can't be reached the answer is 503, never "allowed".
+
+        Redis here keeps data on disk only by periodic snapshots unless it is set up with `appendonly yes`: a crash can
+        forget the last few minutes of claims, so a link used just before it could be opened once more."""
+        redix = self._redix_for_one_time()
+        key = f"filer:ot:{nonce}"
+        ttl = max(1, expires - int(time.time()))
+        try:
+            if await redix.set(key, client, ex=ttl, nx=True):
+                return True
+            if self.one_time_mode() == "strict":
+                return False
+            earlier = await redix.get(key)
+        except (OSError, RuntimeError, TimeoutError) as exc:
+            _log_redis_failure(exc)
+            arc.relay.throw("one-time links are unavailable right now", status=503, code="one_time_unavailable")
+        except Exception as exc:  # noqa: BLE001 - redis-py's own errors (connection, timeout, response) all mean "can't tell"
+            if type(exc).__module__.split(".")[0] != "redis":
+                raise
+            _log_redis_failure(exc)
+            arc.relay.throw("one-time links are unavailable right now", status=503, code="one_time_unavailable")
+        if earlier is None:  # expired between the two calls: the link is over
             return False
-        earlier = await arc.relay.sql_one('SELECT client FROM "filerlinkuse" WHERE nonce = $1', nonce)
-        return earlier is not None and hmac.compare_digest(earlier["client"], client)
+        earlier_text = earlier.decode() if isinstance(earlier, bytes) else str(earlier)
+        return hmac.compare_digest(earlier_text, client)
 
     def public_url(self) -> str:
         """This site's own address (`https://arc.example.com`), for a link that leaves the site. The `filer_public_url`
@@ -699,7 +724,8 @@ class FilerProvider:
           (`filer_one_time_mode`: `bound` lets that same client open it again until it expires, so a video can seek
           and resume; `strict` answers exactly one request). Later requests, or another client, get 410. Default:
           the `filer_links_one_time` setting. Not served by nginx's own `secure_link` check, which can't keep state:
-          these links must reach ARC.
+          these links must reach ARC. They need Redis (the optional redix plugin): without it `sign_url` refuses
+          (503 `one_time_unavailable`) instead of making a link that could be used twice.
         * `storage_link=True` instead returns the storage's own temporary link, skipping ARC (and its checks, and
           one-time use) when the file's storage redirects. `disposition` (`inline` or `attachment`) applies to it.
 
@@ -731,6 +757,8 @@ class FilerProvider:
                 if link:
                     return link
         once = self.links_one_time_default() if one_time is None else one_time
+        if once and row["private"]:
+            self._redix_for_one_time()  # refuses (503) when use can't be recorded
         return f"{self.public_url()}{self._url_for(row, ttl, one_time=once)}"
 
     async def attach_urls(self, rows: list[dict], *, table: str) -> list[dict]:

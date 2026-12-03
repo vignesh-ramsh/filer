@@ -3,4 +3,4 @@ name = "filer"
 version = "0.1.0"
 capability = "filer"
 requires = ["pgdb", "relay"]
-optional_requires = ["gateway"]
+optional_requires = ["gateway", "redix"]
