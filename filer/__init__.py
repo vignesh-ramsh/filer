@@ -724,8 +724,9 @@ class FilerProvider:
           (`filer_one_time_mode`: `bound` lets that same client open it again until it expires, so a video can seek
           and resume; `strict` answers exactly one request). Later requests, or another client, get 410. Default:
           the `filer_links_one_time` setting. Not served by nginx's own `secure_link` check, which can't keep state:
-          these links must reach ARC. They need Redis (the optional redix plugin): without it `sign_url` refuses
-          (503 `one_time_unavailable`) instead of making a link that could be used twice.
+          these links must reach ARC. They need Redis or Valkey (the optional redix plugin): without it, or while it
+          does not answer, `sign_url` refuses (503 `one_time_unavailable`) instead of making a link that could be
+          used twice, and a one-time link that is opened while it is down gets 503 too.
         * `storage_link=True` instead returns the storage's own temporary link, skipping ARC (and its checks, and
           one-time use) when the file's storage redirects. `disposition` (`inline` or `attachment`) applies to it.
 
@@ -758,7 +759,9 @@ class FilerProvider:
                     return link
         once = self.links_one_time_default() if one_time is None else one_time
         if once and row["private"]:
-            self._redix_for_one_time()  # refuses (503) when use can't be recorded
+            # refuse (503) when the use can't be recorded: Redis not installed or not open, or not answering now
+            if not (await self._redix_for_one_time().health()).get("ok"):
+                arc.relay.throw("one-time links are unavailable right now", status=503, code="one_time_unavailable")
         return f"{self.public_url()}{self._url_for(row, ttl, one_time=once)}"
 
     async def attach_urls(self, rows: list[dict], *, table: str) -> list[dict]:
