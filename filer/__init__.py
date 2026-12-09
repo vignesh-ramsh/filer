@@ -388,7 +388,6 @@ class FilerProvider:
             return {
                 "ok": False,
                 "error": str(exc),
-                "summary": "File storages and virus scanning.",
                 "checks": [{"label": "Storages", "status": "down", "detail": shorten_paths(str(exc))}],
             }
         storage_checks, av = await asyncio.gather(
@@ -406,7 +405,6 @@ class FilerProvider:
             metrics.append({"label": "Files awaiting a scan", "value": av["pending"]})
         return {
             "ok": all(c["status"] != "down" for c in checks),
-            "summary": "File storages and virus scanning.",
             "checks": checks,
             "metrics": metrics,
         }
