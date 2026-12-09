@@ -228,6 +228,24 @@ def _measure(path: Path) -> tuple[int, str]:
     return path.stat().st_size, digest.hexdigest()
 
 
+_ABSOLUTE_PATH = re.compile(r"(?<![\w.~/])/(?:[\w.@+-]+/)+[\w.@+-]+")
+
+
+def shorten_paths(text: str) -> str:
+    """`text` with machine paths made short enough for the Health page: the project folder becomes its own name
+    (`/Users/me/arc-desk/files` -> `arc-desk/files`), and any other absolute path keeps only its last two parts
+    (`/var/run/clamav/clamd.ctl` -> `clamav/clamd.ctl`), so a report never shows where on the machine things are."""
+    from arc.runtime import find_project_root
+
+    try:
+        root = find_project_root()
+    except Exception:  # noqa: BLE001 - no project (a bare test): nothing to make relative to
+        root = None
+    if root is not None:
+        text = text.replace(str(root), root.name)
+    return _ABSOLUTE_PATH.sub(lambda m: "/".join(m.group(0).split("/")[-2:]), text)
+
+
 class FilerProvider:
     def __init__(self, kernel: Any) -> None:
         self._kernel = kernel
@@ -333,6 +351,86 @@ class FilerProvider:
             "oldest_pending_seconds": int((arc.tz.utcnow() - oldest).total_seconds()) if oldest else None,
             "max_scan_bytes": self.scan_max_bytes(),
         }
+
+    #: How long the Health page waits for one storage to answer before calling it down. The whole report must
+    #: come back inside the page's own 5 seconds, and every storage is asked at the same time.
+    _STORAGE_HEALTH_TIMEOUT = 3.0
+
+    async def health(self) -> dict:
+        """The standard report (admin/_health.py describes it): each configured storage with its own health
+        (the same read-only check as the admin's "test connection"), and the antivirus engine. A failing storage
+        or a scanner that is down while scanning is on is `down`; scanning being off is not a fault."""
+        from filer import storages as _storages
+
+        async def probe(entry: dict) -> dict:
+            title, kind = entry["title"], entry["kind"]
+            label = f"Storage {title} ({kind})"
+            try:
+                result = await asyncio.wait_for(
+                    (await _storages.provider(title)).check(), timeout=self._STORAGE_HEALTH_TIMEOUT
+                )
+            except asyncio.TimeoutError:
+                return {"label": label, "status": "down", "detail": f"No answer within {self._STORAGE_HEALTH_TIMEOUT:g} s"}
+            except Exception as exc:  # noqa: BLE001 - whatever is wrong with a storage is the finding
+                return {"label": label, "status": "down", "detail": shorten_paths(f"{type(exc).__name__}: {exc}")}
+            check = {
+                "label": label,
+                "status": "ok" if result["ok"] else "down",
+                "detail": shorten_paths(str(result.get("detail") or "")),
+            }
+            if "ms" in result:
+                check["ms"] = result["ms"]
+            return check
+
+        try:
+            listed = await _storages.list_storages()
+        except Exception as exc:  # noqa: BLE001 - a database that does not answer is the finding
+            return {
+                "ok": False,
+                "error": str(exc),
+                "summary": "File storages and virus scanning.",
+                "checks": [{"label": "Storages", "status": "down", "detail": shorten_paths(str(exc))}],
+            }
+        storage_checks, av = await asyncio.gather(
+            asyncio.gather(*(probe(entry) for entry in listed)),
+            self._antivirus_check(),
+        )
+        healthy = sum(1 for c in storage_checks if c["status"] == "ok")
+        checks = [*storage_checks, av["check"]]
+        metrics = [
+            {"label": "Configured storages", "value": len(listed), "hint": "The built-in local storage plus the ones added in Settings"},
+            {"label": "Healthy storages", "value": healthy, "hint": "Answered their read-only check"},
+            {"label": "Files stored", "value": sum(int(entry.get("files") or 0) for entry in listed)},
+        ]
+        if av["pending"]:
+            metrics.append({"label": "Files awaiting a scan", "value": av["pending"]})
+        return {
+            "ok": all(c["status"] != "down" for c in checks),
+            "summary": "File storages and virus scanning.",
+            "checks": checks,
+            "metrics": metrics,
+        }
+
+    async def _antivirus_check(self) -> dict:
+        """The antivirus engine as one check, plus how many files wait for a verdict."""
+        try:
+            status = await asyncio.wait_for(self.antivirus_status(), timeout=4.5)
+        except asyncio.TimeoutError:
+            return {"pending": 0, "check": {"label": "Antivirus (ClamAV)", "status": "down", "detail": "No answer in time"}}
+        except Exception as exc:  # noqa: BLE001 - shown on the page
+            return {"pending": 0, "check": {"label": "Antivirus (ClamAV)", "status": "down", "detail": shorten_paths(f"{type(exc).__name__}: {exc}")}}
+        scanning = [name for name, on in (("private", status["scan_private"]), ("public", status["scan_public"])) if on]
+        scope = f"scanning {' and '.join(scanning)} uploads" if scanning else "scanning is off"
+        pending = int(status["pending_scans"] or 0)
+        if status["connected"]:
+            version = f" {status['version']}" if status["version"] else ""
+            check = {"status": "ok", "detail": f"Connected{version}; {scope}"}
+        elif scanning:
+            waiting = f"; {pending} file(s) waiting for a scan" if pending else ""
+            check = {"status": "down", "detail": shorten_paths(f"Not reachable at {status['socket']}; {scope}{waiting}")}
+        else:
+            check = {"status": "ok", "detail": f"Not connected; {scope}"}
+        return {"pending": pending, "check": {"label": "Antivirus (ClamAV)", **check}}
 
     def purge_after_days(self) -> int:
         return arc.settings.get(PURGE_AFTER_DAYS_KEY)
