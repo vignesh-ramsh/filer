@@ -1,5 +1,7 @@
 [plugin]
 name = "filer"
+title = "File Storage"
+description = "Stores, scans and serves uploaded files on local disk or S3 storage."
 version = "0.1.0"
 capability = "filer"
 requires = ["pgdb", "relay"]
