@@ -17,23 +17,28 @@ What a title means:
 
 A title can never be changed (files record it), and a storage that files still use cannot be deleted.
 
-Rows are cached for a few seconds (`_TTL_SECONDS`) so a download does not cost a query: a change made in one process
-reaches the others within that time, and the process that made it sees it at once.
+Every storage is kept in memory (`_storages`, an arc.inmemory.InMemoryCopy), so a download, an upload and every page
+use it without a query. A write reads them again in the process that made it at once, and in every other process on
+this server within about half a second (the `filer.storages.changed` broadcast); a change no hook saw is picked up
+within a minute.
 """
 
 from __future__ import annotations
 
+import logging
 import re
 import time
+from dataclasses import dataclass
 from typing import Any
 
 import arc
+from arc.inmemory import InMemoryCopy
 from filer.providers import PROVIDERS, StorageConfig
 
 LOCAL = "local"
 KINDS = ("s3", "crate")
 TITLE_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,38}[a-z0-9]$")
-_TTL_SECONDS = 5.0
+_logger = logging.getLogger("filer")
 
 # A storage may name only secrets meant for it. Without this limit a Superuser could point a storage at an endpoint
 # of their own and name `pgdb_dsn` (or any other secret) as its key: the key is sent to the endpoint, so the secret
@@ -188,20 +193,49 @@ class BoundStorage:
 
 
 # --------------------------------------------------------------------------------------------------------------------
-# The cache
+# The storages, in memory
 # --------------------------------------------------------------------------------------------------------------------
 
-_cache: dict[str, tuple[float, StorageConfig | None]] = {}
+CHANGED_EVENT = "filer.storages.changed"
+
+#: A storage asked for by title that the copy does not have may have been made a moment ago in another process: the
+#: copy is read again before saying there is none, unless it was read less than this long ago.
+_MISS_REREAD_SECONDS = 1.0
+
+#: How long the first page served by a process may wait for the first read of the storages (see csp_sources).
+_CSP_COLD_WAIT_SECONDS = 0.5
 
 
-def invalidate(title: str | None = None) -> None:
-    """Forget what was read for `title` (everything when None): the next use reads the row again."""
-    global _csp_cache
-    _csp_cache = None  # the page policy may depend on any storage
-    if title is None:
-        _cache.clear()
-    else:
-        _cache.pop(title, None)
+@dataclass(frozen=True)
+class _Storages:
+    configs: dict[str, StorageConfig]  # title -> config
+    csp: dict[str, list[str]]  # what csp_sources() gives, worked out once per read
+
+
+async def _read_all() -> _Storages:
+    rows = await arc.relay.list("filerstorage", fields=_ROW_FIELDS, limit=None)
+    configs: dict[str, StorageConfig] = {}
+    for row in rows:
+        try:
+            configs[row["title"]] = config_from_row(row)
+        except Exception as exc:  # noqa: BLE001 - one bad row must not keep every other storage from loading
+            _logger.warning("filer: storage %r can't be read and is left out (%s: %s)", row.get("title"), type(exc).__name__, exc)
+    origins = sorted({o for config in configs.values() if config.redirect_always for o in redirect_origins(config)})
+    csp = {"img-src": origins, "frame-src": origins, "media-src": origins} if origins else {}
+    return _Storages(configs, csp)
+
+
+#: Every named storage, in memory: an upload, a download and every page read them here, never the database. A write
+#: (the FilerStorage hook, the admin API) calls invalidate(), which reads them again in this process and tells the
+#: others; and they are read again in the background once a minute old, for a change no hook saw.
+_storages = InMemoryCopy("filer storages", _read_all, changed_event=CHANGED_EVENT)
+
+
+def invalidate(title: str | None = None, *, broadcast: bool = True) -> None:
+    """A storage was written (`title` says which; every storage is read again either way). In this process the next
+    upload or download waits for that read; pages use what was read last until it is in. With `broadcast`, every
+    other process on this server reads them again too, within about half a second."""
+    _storages.changed(broadcast=broadcast)
 
 
 def config_from_row(row: dict) -> StorageConfig:
@@ -226,13 +260,9 @@ def config_from_row(row: dict) -> StorageConfig:
 
 
 async def _row_config(title: str) -> StorageConfig | None:
-    now = time.monotonic()
-    cached = _cache.get(title)
-    if cached is not None and now - cached[0] < _TTL_SECONDS:
-        return cached[1]
-    row = await arc.relay.get("filerstorage", {"title": title}, _ROW_FIELDS)
-    config = config_from_row(row) if row else None
-    _cache[title] = (now, config)
+    config = (await _storages.get()).configs.get(title)
+    if config is None:  # maybe made a moment ago in another process: look again (at most once a second) before saying no
+        config = (await _storages.get_fresh(_MISS_REREAD_SECONDS)).configs.get(title)
     return config
 
 
@@ -411,9 +441,6 @@ def secret_key_names() -> list[str]:
 # The page policy: where a redirected image, PDF or video may come from
 # --------------------------------------------------------------------------------------------------------------------
 
-_csp_cache: tuple[float, dict[str, list[str]]] | None = None
-
-
 def _origin_of(url: str) -> str | None:
     """`scheme://host[:port]` of an http(s) address, nothing else (no user name, path or query), or None."""
     from urllib.parse import urlsplit
@@ -447,13 +474,11 @@ def redirect_origins(config: StorageConfig) -> list[str]:
 async def csp_sources() -> dict[str, list[str]]:
     """What the gateway adds to the page policy (`gateway.add_csp_extra`): the addresses of every storage set to
     "always redirect", for images, frames (a PDF) and media. Nothing for a storage that does not redirect inline
-    files, so the policy stays as strict as it was. Read at most every few seconds."""
-    global _csp_cache
-    now = time.monotonic()
-    if _csp_cache is not None and now - _csp_cache[0] < _TTL_SECONDS:
-        return _csp_cache[1]
-    rows = await arc.relay.list("filerstorage", filters={"redirect_always": True}, fields=_ROW_FIELDS, limit=None)
-    origins = sorted({o for row in rows for o in redirect_origins(config_from_row(row))})
-    sources = {"img-src": origins, "frame-src": origins, "media-src": origins} if origins else {}
-    _csp_cache = (now, sources)
-    return sources
+    files, so the policy stays as strict as it was.
+
+    Asked on every response, so it never waits for the database: it gives the storages read last, even while they
+    are being read again after a change. Only the first page a process serves may wait, at most
+    _CSP_COLD_WAIT_SECONDS, for the first read; if that isn't in by then (the database is down), the page gets the
+    strict policy, which allows no extra address."""
+    loaded = await _storages.get(wait=False, cold_wait=_CSP_COLD_WAIT_SECONDS)
+    return loaded.csp if loaded is not None else {}

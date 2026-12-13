@@ -32,14 +32,24 @@ def serving(monkeypatch, tmp_path):
     }
     settings = SimpleNamespace(get=lambda *args, **kwargs: None)
 
-    async def get(*args):
-        return row
+    storage_row = {"id": "st_s3", "title": "s3", "kind": "s3", "bucket": "test-bucket"}
+
+    async def get(table, *args):
+        return row  # the FilerFile row
+
+    async def list_rows(table, **kwargs):
+        # storages.provider() reads every named storage once into memory (filer.storages._storages)
+        assert table == "filerstorage"
+        return [storage_row]
+
+    from filer import storages
+    storages._storages.reset()
 
     def throw(message, *, status=400, code=None, **kwargs):
         raise HTTPError(status, {"error": message, "code": code})
 
     relay = SimpleNamespace(
-        get=get, all_columns=lambda _: [], throw=throw,
+        get=get, list=list_rows, all_columns=lambda _: [], throw=throw,
         whitelist=lambda **kwargs: lambda func: func,
     )
     monkeypatch.setattr(arc, "settings", settings)
@@ -55,8 +65,8 @@ def serving(monkeypatch, tmp_path):
     body = io.BytesIO(b"abcdef")
     client = SimpleNamespace(get_object=Mock(return_value={"Body": body}))
     provider = S3Provider()
-    monkeypatch.setattr(provider, "_s3_settings", lambda: S3Settings(redirect_over_mb=0))
-    monkeypatch.setattr(provider, "_bucket", lambda: "test-bucket")
+    monkeypatch.setattr(provider, "_s3_settings", lambda *args: S3Settings(redirect_over_mb=0))
+    monkeypatch.setattr(provider, "_bucket", lambda *args: "test-bucket")
     monkeypatch.setattr(provider, "_client", lambda *args: client)
     monkeypatch.setitem(PROVIDERS, "s3", provider)
 

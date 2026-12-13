@@ -1312,6 +1312,7 @@ def register(kernel: Any) -> None:
         "`files` folder inside the project. Changed on the server only (`arc settings set filer_local_root <folder>`): "
         "ARC serves any file inside it, so it must not be repointable from the admin console.",
         operator_only=True,
+        applies="restart",
     )
     kernel.settings.declare(
         DEFAULT_STORAGE_KEY, default=DEFAULT_STORAGE,
@@ -1441,6 +1442,7 @@ def register(kernel: Any) -> None:
         "little above the biggest file you allow (`filer_max_upload_bytes`), by a few megabytes for the form around "
         "the file. Restart to apply; if you raise it, the web server in front (nginx) must be told too: run "
         "`arc deploy prod`.",
+        applies="restart",
     )
     kernel.settings.declare(
         STREAM_CHUNK_KB_KEY,
@@ -1552,11 +1554,19 @@ def register(kernel: Any) -> None:
             f"({max_upload} bytes), so an upload near the file limit is refused as too big as a request. Raise "
             f"{MAX_UPLOAD_REQUEST_BYTES_KEY} to at least {max_upload + REQUEST_OVERHEAD_BYTES}."
         )
+    from filer import storages as _storages
+
+    # Every storage is kept in memory (filer.storages); a write in any process on this server tells the others.
+    arc.events.declare(
+        _storages.CHANGED_EVENT,
+        doc="A named storage (FilerStorage) was created, changed or deleted. Broadcast to every process on this "
+        "server that runs the process bridge; each reads the storages again in the background.",
+    )
+    _storages._storages.reset()  # a new boot may be on another database (tests boot several): nothing carries over
+    _storages._storages.subscribe()
     if kernel.has("gateway"):
         # A storage set to "always redirect" sends images and PDFs straight to the browser: the page policy has to
         # allow that storage's address (images, frames, media), and only that.
-        from filer import storages as _storages
-
         kernel.get("gateway").add_csp_extra(_storages.csp_sources)
     kernel.export(CAPABILITY, provider, requires=["pgdb", "relay"], optional_requires=["gateway"])
 

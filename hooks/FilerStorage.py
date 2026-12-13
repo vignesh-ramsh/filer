@@ -4,7 +4,8 @@
   changed, a type that can't be changed, an address and secrets that make sense (`filer.storages.clean`);
 * a storage that files still use can't be deleted (a file in `deleted` status still has bytes there until the purge
   job removes them, so it counts);
-* once a change is committed, the cached copy of that storage is dropped.
+* once a change is committed, the storages are read again, in this process and (by the `filer.storages.changed`
+  broadcast) in every other one on this server.
 """
 
 import arc
@@ -34,6 +35,6 @@ async def refuse_to_delete_a_storage_in_use(ctx):
 
 @arc.relay.after_commit
 async def forget_the_cached_storage(ctx):
-    for row in (ctx.old, ctx.new):
-        if row and row.get("title"):
-            storages.invalidate(row["title"])
+    # read every storage again here, and tell every other process on this server (filer.storages.changed)
+    title = (ctx.new or ctx.old or {}).get("title")
+    storages.invalidate(title)
