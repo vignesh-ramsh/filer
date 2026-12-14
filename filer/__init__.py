@@ -1308,6 +1308,7 @@ def register(kernel: Any) -> None:
     # int/float/bool/str, no collection support (filer/content_types.py parses it).
     kernel.settings.declare(
         LOCAL_ROOT_KEY,
+        type=str,
         doc="The folder on this server where uploaded files are kept when storage is `local`. If empty, ARC uses a "
         "`files` folder inside the project. Changed on the server only (`arc settings set filer_local_root <folder>`): "
         "ARC serves any file inside it, so it must not be repointable from the admin console.",
@@ -1316,6 +1317,7 @@ def register(kernel: Any) -> None:
     )
     kernel.settings.declare(
         DEFAULT_STORAGE_KEY, default=DEFAULT_STORAGE,
+        type=str,
         doc="Where uploaded files are kept: `local` (a folder on this server), `s3` (an Amazon S3 bucket or a "
         "service that works like it) or `crate` (a Crate file server). Or the title of a storage made on the Files, "
         "Storage page (for example `contracts-vault`).",
@@ -1323,6 +1325,7 @@ def register(kernel: Any) -> None:
     kernel.settings.declare(
         ALLOWED_CONTENT_TYPES_KEY,
         default=_content_types.DEFAULT_ALLOWED_CONTENT_TYPES,
+        type=str,
         doc="The only kinds of file that may be uploaded, as a comma-separated list of file types (MIME types) such "
         "as `image/png,application/pdf`. Exact types only: there are no wildcards, so `image/*` allows nothing. Until "
         "you change it, it is the usual pictures, documents, spreadsheets, presentations, text and CSV files and zip "
@@ -1368,6 +1371,7 @@ def register(kernel: Any) -> None:
     )
     kernel.settings.declare(
         CLAMAV_SOCKET_KEY, default=DEFAULT_CLAMAV_SOCKET,
+        type=str,
         doc="Where the ClamAV virus scanner listens on this server (the path of its socket file). Used only when "
         "virus scanning is turned on for uploads.",
     )
@@ -1394,6 +1398,7 @@ def register(kernel: Any) -> None:
     kernel.settings.declare(
         PUBLIC_URL_KEY,
         default="",
+        type=str,
         doc="This site's public address (`https://arc.example.com`), put in front of a download link that has to work "
         "outside the site, as `arc.filer.sign_url()` makes. If empty, `authn_public_url` is used; with neither, the "
         "link is relative to the site (`/files/...`).",
@@ -1408,18 +1413,21 @@ def register(kernel: Any) -> None:
     kernel.settings.declare(
         ONE_TIME_MODE_KEY,
         default="bound",
+        type=str,
         doc="How a one-time link is used up: `bound` (the first client to open it may open it again until it "
         "expires, so a video can seek and resume) or `strict` (it answers exactly one request).",
     )
     kernel.settings.declare(
         URL_SIGNING_SCHEME_KEY,
         default="md5",
+        type=str,
         doc="How download links are signed: `md5` (the default, needed when nginx checks the links itself with "
         "`secure_link_md5`) or `hmac-sha256` (stronger). Switch to `hmac-sha256` only if nginx does not check "
         "these links, or they will be refused.",
     )
     kernel.settings.declare(
         SIGNING_SECRET_KEY, secret=True,
+        type=str,
         doc="A private key used to sign file download links so that nobody can forge one. ARC creates it by itself "
         "the first time it starts. If you change it, download links you already handed out stop working.",
     )
@@ -1480,12 +1488,14 @@ def register(kernel: Any) -> None:
     _uploads.declare_settings(kernel)
     kernel.settings.declare(
         "filer_s3_addressing_style", default="auto",
+        type=str,
         doc="How ARC builds S3 addresses: `auto` (let the library decide: the right choice for Amazon S3), `path` "
         "(`https://host/bucket/key`: what MinIO and most self-hosted services need) or `virtual` "
         "(`https://bucket.host/key`).",
     )
     kernel.settings.declare(
         "filer_s3_checksum_mode", default="auto",
+        type=str,
         doc="Whether ARC adds extra integrity checksums to S3 requests. `auto` (default): yes for Amazon S3, no when "
         "the storage has an endpoint (not Amazon), because many S3-compatible services reject them. `when_supported` forces "
         "them on, `when_required` forces them off.",
@@ -1497,10 +1507,12 @@ def register(kernel: Any) -> None:
     )
     kernel.settings.declare(
         "filer_s3_server_side_encryption", default="",
+        type=str,
         doc="Ask S3 to encrypt files at rest: empty (the bucket's own default), `AES256`, or `aws:kms`.",
     )
     kernel.settings.declare(
         "filer_s3_sse_kms_key_id", default="",
+        type=str,
         doc="The KMS key to use when `filer_s3_server_side_encryption` is `aws:kms`. Empty uses the account's default "
         "S3 key.",
     )

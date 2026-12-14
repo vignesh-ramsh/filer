@@ -72,6 +72,7 @@ def declare_settings(kernel: Any) -> None:
     kernel.settings.declare(
         SPOOL_DIR_KEY,
         operator_only=True,
+        type=str,
         doc="The folder where an upload is kept while it is being received, before it is stored. If empty, ARC uses "
         "a `.incoming` folder inside the local storage folder, which makes storing a received file instant. It "
         "must have room for your biggest uploads. Changed on the server only (`arc settings set filer_spool_dir "
