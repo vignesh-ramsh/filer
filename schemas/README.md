@@ -2,7 +2,7 @@
 
 One JSON file per table this plugin OWNS (creates). Loaded via `pgdb.register_model(...)` in `__init__.py`. The filename (minus `.json`) becomes the table's file **stem** — the only valid value for a REFERENCE/TABLE field's `target` elsewhere, never the physical, slugified table name (docs/arc.MD §3.9).
 
-Every normal table must declare at least one business `"unique": true` field of its own (not just the auto-injected `id`).
+Every row is identified by the auto-injected `id` (a UUID v7 that is never reused). A business identifier is optional: add a `"unique": true` field (a code, number or slug) when people or other systems need to refer to rows by it, or when `match_on` upserts and imports should be guaranteed by the database.
 
 Example — `Department.json`:
 
