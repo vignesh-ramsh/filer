@@ -527,7 +527,6 @@ class FilerProvider:
         storage: str | None = None,
         private: bool = True,
         path: str | None = None,
-        by: str | None = None,
     ) -> dict:
         """Store `content` (already in memory). For a big file use `receive_upload` + `upload_file` instead."""
         return await self._store(
@@ -539,7 +538,6 @@ class FilerProvider:
             storage=storage,
             private=private,
             path=path,
-            by=by,
         )
 
     async def upload_file(
@@ -553,7 +551,6 @@ class FilerProvider:
         storage: str | None = None,
         private: bool = True,
         path: str | None = None,
-        by: str | None = None,
         move: bool = False,
     ) -> dict:
         """Store the file at `file_path` without reading it into memory. `size` and `checksum` (the SHA-256 hex
@@ -572,7 +569,6 @@ class FilerProvider:
             storage=storage,
             private=private,
             path=path,
-            by=by,
         )
 
     async def _store(
@@ -586,7 +582,6 @@ class FilerProvider:
         storage: str | None,
         private: bool,
         path: str | None,
-        by: str | None,
     ) -> dict:
         from filer import storages as _storages
 
@@ -636,7 +631,6 @@ class FilerProvider:
                 "path": normalized_path,
                 "status": "uploading",
             },
-            by=by,
         )
         try:
             final_status = None
@@ -652,7 +646,7 @@ class FilerProvider:
             elif final_status is None:
                 await source.put(provider, storage_key, content_type, filename)
                 final_status = "pending" if scanning and not skip_scan else "skipped"
-            row = await arc.relay.save("filerfile", {"id": row["id"], "status": final_status}, by=by)
+            row = await arc.relay.save("filerfile", {"id": row["id"], "status": final_status})
         except BaseException:
             # Shielded: a cancelled request (the client went away while the file was being stored) must still
             # take back the row and whatever was stored.

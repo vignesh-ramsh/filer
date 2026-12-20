@@ -158,7 +158,6 @@ async def file_upload(
             storage=storage,
             private=private_bool,
             path=path,
-            by=identity.email,
             move=True,
         )
     return {
