@@ -282,10 +282,10 @@ async def upload_target(title: str) -> BoundStorage:
     try:
         storage = await provider(title)
     except UnknownStorage:
-        arc.relay.throw(f"unknown storage '{title}'", code="unknown_storage")
+        arc.relay.throw(f"Unknown storage '{title}'.", code="unknown_storage")
     if not storage.uploads_enabled:
         arc.relay.throw(
-            f"storage '{title}' is not taking new uploads", code="storage_uploads_stopped"
+            f"Storage '{title}' is not taking new uploads.", code="storage_uploads_stopped"
         )
     return storage
 

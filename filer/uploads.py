@@ -235,10 +235,7 @@ class ReceivedUpload:
             except TimeoutError:
                 if not deadline.expired():
                     raise
-                raise HTTPError(
-                    408,
-                    {"error": "the upload took too long", "limit_seconds": settings.max_seconds},
-                ) from None
+                raise HTTPError(408, {"error": "The upload took too long. Try again.", "code": "upload_stalled"}) from None
         except BaseException as exc:
             STATS.failed(_reason(exc))
             await self._release()
@@ -261,7 +258,7 @@ class ReceivedUpload:
                 STATS.in_progress -= 1
 
     def _check_room(self) -> None:
-        from gateway.request import HTTPError
+        from gateway.multipart_stream import UploadNoRoom
 
         settings = self._settings
         needed = (
@@ -269,14 +266,8 @@ class ReceivedUpload:
         ) + settings.min_free_bytes
         free = shutil.disk_usage(settings.spool_dir).free
         if free < needed:
-            raise HTTPError(
-                507,
-                {
-                    "error": "the server has no room left to receive this upload",
-                    "needed_bytes": needed,
-                    "free_bytes": free,
-                },
-            )
+            _logger.error("no room for an upload: %s bytes needed, %s free", needed, free)
+            raise UploadNoRoom()
 
     async def _receive(self) -> Any:
         from gateway.multipart import parse_multipart_form
@@ -300,11 +291,9 @@ class ReceivedUpload:
         form = StreamedForm(fields=dict(parsed.fields))
         for name, uploaded in parsed.files.items():
             if len(uploaded.content) > settings.max_file_bytes:
-                from gateway.request import HTTPError
+                from gateway.multipart import file_too_large
 
-                raise HTTPError(
-                    413, {"error": "file too large", "limit_bytes": settings.max_file_bytes}
-                )
+                raise file_too_large(settings.max_file_bytes)
             if self._check_file is not None:
                 self._check_file(name, uploaded.filename, uploaded.content_type)
             form.files[name] = await asyncio.to_thread(

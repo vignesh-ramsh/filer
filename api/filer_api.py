@@ -97,7 +97,7 @@ _MAX_REQUEST_BODY_BYTES = int(_raw_max_body) if _raw_max_body else DEFAULT_MAX_U
 
 def _require_identity(identity):
     if identity is None:
-        arc.relay.throw("authentication required", status=401, code="unauthorized")
+        arc.relay.throw("Authentication required.", status=401, code="unauthorized")
     return identity
 
 
@@ -148,7 +148,7 @@ async def file_upload(
     async with arc.filer.receive_upload(request) as received:
         upload = received.file
         if upload is None:
-            arc.relay.throw("no file part named 'file' in the multipart body", code="missing_file")
+            arc.relay.throw("No file part named 'file' in the multipart body.", code="missing_file")
         row = await arc.filer.upload_file(
             upload.path,
             upload.filename,
@@ -193,7 +193,7 @@ async def serve_file(
 
     row = await arc.relay.get("filerfile", {"file_id": file_id}, arc.relay.all_columns("filerfile"))
     if row is None or row["status"] not in ("clean", "skipped"):
-        arc.relay.throw("not found", status=404, code="not_found")
+        arc.relay.throw("Not found.", status=404, code="not_found")
     if row["private"]:
         # `row["private"]` (the DB row) is authoritative here, never
         # `file_id`'s own pub_/pri_ prefix — the prefix is only a routing
@@ -213,7 +213,7 @@ async def serve_file(
         # A one-time link (`ot`) was signed over the file AND its own random id, so the id can't be added to
         # another link or taken off this one.
         if ot is not None and not re.fullmatch(r"[0-9a-f]{24}", ot):
-            arc.relay.throw("forbidden", status=403, code="forbidden")
+            arc.relay.throw("You are not authorised to do this.", status=403, code="forbidden")
         subject = f"/files/{file_id}" if ot is None else one_time_subject(file_id, ot)
         if not (
             exp_int is not None
@@ -226,10 +226,10 @@ async def serve_file(
                 scheme=arc.filer.url_signing_scheme(),
             )
         ):
-            arc.relay.throw("forbidden", status=403, code="forbidden")
+            arc.relay.throw("You are not authorised to do this.", status=403, code="forbidden")
         if ot is not None and not await _use_up_one_time_link(request, ot, exp_int):
             arc.relay.throw(
-                "this link has already been used", status=410, code="link_used"
+                "This link has already been used.", status=410, code="link_used"
             )
 
     try:
@@ -237,7 +237,7 @@ async def serve_file(
     except storages.UnknownStorage:
         _logger.warning("file %s is in storage '%s', which no longer exists", file_id, row["storage"])
         return Response(
-            content={"error": "file storage temporarily unavailable", "code": "storage_unavailable"},
+            content={"error": "File storage is temporarily unavailable. Try again shortly.", "code": "storage_unavailable"},
             status_code=503,
             headers={"Retry-After": "30", "Cache-Control": "no-store"},
         )
@@ -279,12 +279,12 @@ async def serve_file(
         first = await anext(source, None)
     except FileNotFoundError:
         await source.aclose()
-        arc.relay.throw("not found", status=404, code="not_found")
+        arc.relay.throw("Not found.", status=404, code="not_found")
     except (BotoCoreError, ClientError, OSError):
         await source.aclose()
         _logger.warning("storage read failed for file %s", file_id, exc_info=True)
         return Response(
-            content={"error": "file storage temporarily unavailable", "code": "storage_unavailable"},
+            content={"error": "File storage is temporarily unavailable. Try again shortly.", "code": "storage_unavailable"},
             status_code=503,
             headers={"Retry-After": "30", "Cache-Control": "no-store"},
         )

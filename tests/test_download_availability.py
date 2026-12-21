@@ -99,8 +99,10 @@ async def test_storage_failure_is_http_503_not_a_successful_image(serving, error
     serving.client.get_object.side_effect = error
     response = await request(serving)
     assert response.status_code == 503
-    assert response.json() == {
-        "error": "file storage temporarily unavailable", "code": "storage_unavailable",
+    body = response.json()
+    assert body.pop("request_id", None)
+    assert body == {
+        "error": "File storage is temporarily unavailable. Try again shortly.", "code": "storage_unavailable",
     }
     assert response.headers["retry-after"] == "30"
     assert response.headers["cache-control"] == "no-store"

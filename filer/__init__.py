@@ -177,12 +177,12 @@ def _normalize_path(path: str | None) -> str:
         return _UNGROUPED_PATH
     segments = path.strip("/").split("/")
     if len(segments) > _MAX_PATH_DEPTH:
-        arc.relay.throw(f"path may be at most {_MAX_PATH_DEPTH} levels deep", code="invalid_path")
+        arc.relay.throw(f"Path may be at most {_MAX_PATH_DEPTH} levels deep.", code="invalid_path")
     for segment in segments:
         if not _PATH_SEGMENT_RE.match(segment):
             arc.relay.throw(
-                f"path segment {segment!r} is invalid — only letters, digits, '_', and '-' are allowed "
-                f"per segment, separated by '/'",
+                f"Path segment {segment!r} is invalid — only letters, digits, '_', and '-' are allowed "
+                f"per segment, separated by '/'.",
                 code="invalid_path",
             )
     return "/".join(segments)
@@ -304,7 +304,7 @@ class FilerProvider:
         written (`_store`, which every way of storing a file goes through), so no path can skip it."""
         if not private and not self.allow_public_uploads():
             arc.relay.throw(
-                "public uploads are turned off on this server: every file must be private",
+                "Public uploads are turned off on this server: every file must be private.",
                 status=403,
                 code="public_upload_disabled",
             )
@@ -599,7 +599,7 @@ class FilerProvider:
         max_bytes = self.max_upload_bytes()
         if size > max_bytes:
             arc.relay.throw(
-                f"file exceeds the {max_bytes}-byte upload limit", code="file_too_large"
+                f"File exceeds the {max_bytes}-byte upload limit.", code="file_too_large"
             )
 
         normalized_path = _normalize_path(path)
@@ -751,7 +751,7 @@ class FilerProvider:
         redix = getattr(arc, "redix", None)
         if redix is None or not redix.is_open:
             arc.relay.throw(
-                "one-time links need Redis (the redix plugin), which is not available",
+                "One-time links are not available right now.",
                 status=503,
                 code="one_time_unavailable",
             )
@@ -776,12 +776,12 @@ class FilerProvider:
             earlier = await redix.get(key)
         except (OSError, RuntimeError, TimeoutError) as exc:
             _log_redis_failure(exc)
-            arc.relay.throw("one-time links are unavailable right now", status=503, code="one_time_unavailable")
+            arc.relay.throw("One-time links are unavailable right now.", status=503, code="one_time_unavailable")
         except Exception as exc:  # noqa: BLE001 - redis-py's own errors (connection, timeout, response) all mean "can't tell"
             if type(exc).__module__.split(".")[0] != "redis":
                 raise
             _log_redis_failure(exc)
-            arc.relay.throw("one-time links are unavailable right now", status=503, code="one_time_unavailable")
+            arc.relay.throw("One-time links are unavailable right now.", status=503, code="one_time_unavailable")
         if earlier is None:  # expired between the two calls: the link is over
             return False
         earlier_text = earlier.decode() if isinstance(earlier, bytes) else str(earlier)
@@ -827,7 +827,7 @@ class FilerProvider:
             "filerfile", {"file_id": file_id}, arc.relay.all_columns("filerfile")
         )
         if row is None or row["status"] not in ("clean", "skipped"):
-            arc.relay.throw("file not found", status=404, code="not_found")
+            arc.relay.throw("File not found.", status=404, code="not_found")
         ttl = ttl_seconds or self.default_link_ttl_seconds()
 
         from filer import storages as _storages
@@ -851,7 +851,7 @@ class FilerProvider:
         if once and row["private"]:
             # refuse (503) when the use can't be recorded: Redis not installed or not open, or not answering now
             if not (await self._redix_for_one_time().health()).get("ok"):
-                arc.relay.throw("one-time links are unavailable right now", status=503, code="one_time_unavailable")
+                arc.relay.throw("One-time links are unavailable right now.", status=503, code="one_time_unavailable")
         return f"{self.public_url()}{self._url_for(row, ttl, one_time=once)}"
 
     async def attach_urls(self, rows: list[dict], *, table: str) -> list[dict]:
