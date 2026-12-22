@@ -631,6 +631,7 @@ class FilerProvider:
                 "path": normalized_path,
                 "status": "uploading",
             },
+            output=arc.relay.all_columns("filerfile"),
         )
         try:
             final_status = None
@@ -646,7 +647,7 @@ class FilerProvider:
             elif final_status is None:
                 await source.put(provider, storage_key, content_type, filename)
                 final_status = "pending" if scanning and not skip_scan else "skipped"
-            row = await arc.relay.save("filerfile", {"id": row["id"], "status": final_status})
+            row = await arc.relay.save("filerfile", {"id": row["id"], "status": final_status}, output=arc.relay.all_columns("filerfile"))
         except BaseException:
             # Shielded: a cancelled request (the client went away while the file was being stored) must still
             # take back the row and whatever was stored.
