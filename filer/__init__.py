@@ -617,6 +617,10 @@ class FilerProvider:
 
         dedup_source = await self._dedup_source(checksum) if storage == "local" else None
 
+        # The record is saved on its own, step by step: an API call's transaction must not stay open while a
+        # large file is being stored, and the janitor (tasks/uploads.py) has to see an upload that never
+        # finished. In a hook it stays part of the write that fired it.
+        own = not arc.relay.in_write_transaction()
         row = await arc.relay.save(
             "filerfile",
             {
@@ -632,6 +636,7 @@ class FilerProvider:
                 "status": "uploading",
             },
             output=arc.relay.all_columns("filerfile"),
+            new_transaction=own,
         )
         try:
             final_status = None
@@ -647,17 +652,22 @@ class FilerProvider:
             elif final_status is None:
                 await source.put(provider, storage_key, content_type, filename)
                 final_status = "pending" if scanning and not skip_scan else "skipped"
-            row = await arc.relay.save("filerfile", {"id": row["id"], "status": final_status}, output=arc.relay.all_columns("filerfile"))
+            row = await arc.relay.save(
+                "filerfile",
+                {"id": row["id"], "status": final_status},
+                output=arc.relay.all_columns("filerfile"),
+                new_transaction=own,
+            )
         except BaseException:
             # Shielded: a cancelled request (the client went away while the file was being stored) must still
             # take back the row and whatever was stored.
-            await asyncio.shield(self._abandon_upload(provider, storage_key, row["id"]))
+            await asyncio.shield(self._abandon_upload(provider, storage_key, row["id"], own))
             raise
         if final_status == "pending":
             arc.relay.enqueue(_scan, row["id"])
         return row
 
-    async def _abandon_upload(self, provider: Any, storage_key: str, row_id: Any) -> None:
+    async def _abandon_upload(self, provider: Any, storage_key: str, row_id: Any, own: bool) -> None:
         """Undo a failed upload: delete what was stored under `storage_key` and the `uploading` row. Each step
         is attempted whatever the other does; what cannot be undone here is left for the janitor
         (tasks/uploads.py: a row stuck in `uploading`), and logged."""
@@ -667,7 +677,9 @@ class FilerProvider:
         except Exception:  # noqa: BLE001 - best effort; the janitor repeats it
             _logger.warning("could not remove %s after a failed upload", storage_key, exc_info=True)
         try:
-            await arc.relay.sql('DELETE FROM "filerfile" WHERE id = $1 AND status = $2', row_id, "uploading")
+            await arc.relay.sql(
+                'DELETE FROM "filerfile" WHERE id = $1 AND status = $2', row_id, "uploading", new_transaction=own
+            )
         except Exception:  # noqa: BLE001 - best effort; the janitor repeats it
             _logger.warning("could not remove the upload record %s", row_id, exc_info=True)
 
@@ -1096,13 +1108,20 @@ async def _mark_deleted(file_id: str) -> None:
 async def _decide(row_id: Any, status: str) -> bool:
     """Record a scan's outcome - but only on a file that is still `pending`. Scans overlap (the upload's own job
     and a later rescan can both be running) and take a while: a file the user deleted meanwhile must stay
-    deleted, and a verdict already recorded must not be overwritten. True when this call decided it."""
+    deleted, and a verdict already recorded must not be overwritten. True when this call decided it.
+
+    Saved at once (new_transaction), like every step of a scan: the held file is moved or deleted right after,
+    which a rollback could not undo."""
     if status == "deleted":
         sql = 'UPDATE "filerfile" SET status = $1, deleted_at = $3 WHERE id = $2 AND status = $4 RETURNING id'
-        rows = await arc.relay.sql(sql, status, row_id, arc.tz.utcnow(), "pending")
+        rows = await arc.relay.sql(sql, status, row_id, arc.tz.utcnow(), "pending", new_transaction=True)
     else:
         rows = await arc.relay.sql(
-            'UPDATE "filerfile" SET status = $1 WHERE id = $2 AND status = $3 RETURNING id', status, row_id, "pending"
+            'UPDATE "filerfile" SET status = $1 WHERE id = $2 AND status = $3 RETURNING id',
+            status,
+            row_id,
+            "pending",
+            new_transaction=True,
         )
     return bool(rows)
 
@@ -1189,7 +1208,11 @@ async def _release(row: dict, stored: Any, held: Any, verdict: str) -> None:
     The row is claimed first (`pending` -> `uploading`, which only one job can win), so two jobs never send the same
     file; the claim is given back if sending fails, so the next rescan tries again, and the held file stays."""
     claimed = await arc.relay.sql(
-        'UPDATE "filerfile" SET status = $1 WHERE id = $2 AND status = $3 RETURNING id', "uploading", row["id"], "pending"
+        'UPDATE "filerfile" SET status = $1 WHERE id = $2 AND status = $3 RETURNING id',
+        "uploading",
+        row["id"],
+        "pending",
+        new_transaction=True,
     )
     if not claimed:
         return  # another job has it, or it was deleted meanwhile
@@ -1204,10 +1227,20 @@ async def _release(row: dict, stored: Any, held: Any, verdict: str) -> None:
     except Exception:  # noqa: BLE001 - whatever stopped it, the file stays in quarantine and goes back to pending
         _logger.warning("could not send %s to storage '%s': it stays pending", row["file_id"], row["storage"], exc_info=True)
         await arc.relay.sql(
-            'UPDATE "filerfile" SET status = $1 WHERE id = $2 AND status = $3', "pending", row["id"], "uploading"
+            'UPDATE "filerfile" SET status = $1 WHERE id = $2 AND status = $3',
+            "pending",
+            row["id"],
+            "uploading",
+            new_transaction=True,
         )
         return
-    await arc.relay.sql('UPDATE "filerfile" SET status = $1 WHERE id = $2 AND status = $3', verdict, row["id"], "uploading")
+    await arc.relay.sql(
+        'UPDATE "filerfile" SET status = $1 WHERE id = $2 AND status = $3',
+        verdict,
+        row["id"],
+        "uploading",
+        new_transaction=True,
+    )
     await _quarantine.drop(row["storage_key"])
 
 

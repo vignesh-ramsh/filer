@@ -51,13 +51,18 @@ async def reap_stale_uploads() -> None:
         cutoff,
         _BATCH,
     )
+    # One upload at a time (new_transaction): a rollback cannot bring a deleted file back.
     for row in rows:
         # A file waiting in quarantine whose send-on was cut short by a crash is whole and safe there: give it
         # back to the scan instead of throwing it away.
         held = await quarantine.path_of(row["storage_key"])
         if held is not None and held.stat().st_size == row["size_bytes"]:
             await arc.relay.sql(
-                'UPDATE "filerfile" SET status = $1 WHERE id = $2 AND status = $3', "pending", row["id"], "uploading"
+                'UPDATE "filerfile" SET status = $1 WHERE id = $2 AND status = $3',
+                "pending",
+                row["id"],
+                "uploading",
+                new_transaction=True,
             )
             _logger.warning("the upload %s was cut short while being sent on: back to pending", row["storage_key"])
             continue
@@ -72,7 +77,7 @@ async def reap_stale_uploads() -> None:
             )
             continue
         await arc.relay.sql(
-            'DELETE FROM "filerfile" WHERE id = $1 AND status = $2', row["id"], "uploading"
+            'DELETE FROM "filerfile" WHERE id = $1 AND status = $2', row["id"], "uploading", new_transaction=True
         )
         _logger.warning("removed the abandoned upload %s", row["storage_key"])
 

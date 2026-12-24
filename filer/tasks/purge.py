@@ -29,8 +29,9 @@ async def purge_deleted_files() -> None:
         filters={"status": "deleted", "deleted_at": {"lte": cutoff}},
         limit=None,
     )
+    # Each record goes on its own, right after its file: a rollback cannot bring a deleted file back.
     for row in rows:
         await (await storages.provider(row["storage"])).delete(row["storage_key"])
         await quarantine.drop(row["storage_key"])  # a file deleted while still waiting to be scanned
-        await arc.relay.sql('DELETE FROM "filerfile" WHERE id = $1', row["id"])
+        await arc.relay.sql('DELETE FROM "filerfile" WHERE id = $1', row["id"], new_transaction=True)
 

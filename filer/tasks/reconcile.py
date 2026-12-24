@@ -93,6 +93,9 @@ async def reconcile_orphaned_files() -> None:
             return  # nothing left, or the same rows came back (never loop forever)
         for row in fresh:
             seen.add(str(row["id"]))
+            # On its own: there can be very many, and none depends on another.
             await arc.relay.save(
-                "filerfile", {"id": row["id"], "status": "deleted", "deleted_at": arc.tz.utcnow()}
+                "filerfile",
+                {"id": row["id"], "status": "deleted", "deleted_at": arc.tz.utcnow()},
+                new_transaction=True,
             )
