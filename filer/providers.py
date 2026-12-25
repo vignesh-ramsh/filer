@@ -758,7 +758,7 @@ class CrateProvider:
     """
 
     def __init__(self) -> None:
-        import urllib3
+        import urllib3  # arc: fixed address
 
         # One pool for every call (it is safe to share between threads). Retries only where nothing has been sent
         # yet (a failed connection): a request that reached Crate is never repeated behind the caller's back.
@@ -779,7 +779,7 @@ class CrateProvider:
         key_needed: bool = True,
         stream: bool = False,
     ) -> Any:
-        import urllib3
+        import urllib3  # arc: fixed address
 
         sent = dict(headers or {})
         if key_needed:

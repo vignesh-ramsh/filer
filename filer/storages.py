@@ -220,6 +220,7 @@ async def _read_all() -> _Storages:
             configs[row["title"]] = config_from_row(row)
         except Exception as exc:  # noqa: BLE001 - one bad row must not keep every other storage from loading
             _logger.warning("filer: storage %r can't be read and is left out (%s: %s)", row.get("title"), type(exc).__name__, exc)
+    arc.guard.allow("filer", [address for config in configs.values() for address in addresses(config)])
     origins = sorted({o for config in configs.values() if config.redirect_always for o in redirect_origins(config)})
     csp = {"img-src": origins, "frame-src": origins, "media-src": origins} if origins else {}
     return _Storages(configs, csp)
@@ -469,6 +470,17 @@ def redirect_origins(config: StorageConfig) -> list[str]:
             return ["https://*.amazonaws.com"]
         return [f"https://{config.bucket}.s3.{config.region}.amazonaws.com", f"https://s3.{config.region}.amazonaws.com"]
     return []
+
+
+def addresses(config: StorageConfig) -> list[str]:
+    """What ARC itself connects to for this storage, for the connection guard (arc.guard): it may well be inside."""
+    if config.endpoint:
+        return [config.endpoint]
+    found = [origin for origin in redirect_origins(config) if "*" not in origin]  # Amazon, maybe over a private link
+    if not config.secret_ref:
+        # No keys: boto3 asks the server (EC2, then ECS and EKS) for its own, at these fixed addresses.
+        found += ["http://169.254.169.254", "http://169.254.170.2", "http://169.254.170.23"]
+    return found
 
 
 async def csp_sources() -> dict[str, list[str]]:

@@ -728,6 +728,35 @@ class FilerProvider:
     async def get_file(self, file_id: str) -> dict | None:
         return await arc.relay.get("filerfile", {"file_id": file_id}, arc.relay.all_columns("filerfile"))
 
+    def may_read(self, row: dict) -> bool:
+        """Whether whoever this code runs for may read the file `row` (from `get_file`) on that alone: a public file, their
+        own upload, or anything for a Superuser and for code that runs for nobody (a scheduled job, the terminal). A
+        private file may also be shown to others by a record that holds it; only the code that read it can know that."""
+        ctx = arc.relay.context()
+        if not row["private"] or "Superuser" in ctx.roles or (ctx.user is None and ctx.request_id is None):
+            return True
+        return ctx.user is not None and row["created_by"] == ctx.user
+
+    async def read_file(self, file_id: str, *, max_bytes: int | None = None) -> tuple[dict, bytes]:
+        """The row of a file and its whole content, from whichever storage holds it. For code that needs the bytes (an
+        email attachment): it does not ask who for (see `may_read`). 404 for a file that is not there or can't be served
+        yet, 413 for one larger than `max_bytes`."""
+        from filer import storages as _storages
+
+        row = await self.get_file(file_id)
+        if row is None or row["status"] not in ("clean", "skipped"):
+            arc.relay.throw("File not found.", status=404, code="not_found")
+        if max_bytes is not None and row["size_bytes"] > max_bytes:
+            arc.relay.throw("This file is too large.", status=413, code="file_too_large")
+        try:
+            storage = await _storages.provider(row["storage"])
+        except _storages.UnknownStorage:
+            arc.relay.throw("File storage is temporarily unavailable. Try again shortly.", status=503, code="storage_unavailable")
+        try:
+            return row, await storage.read(row["storage_key"])
+        except FileNotFoundError:
+            arc.relay.throw("File not found.", status=404, code="not_found")
+
     def _url_for(self, row: dict, ttl_seconds: int | None = None, *, one_time: bool = False) -> str:
         from filer.tokens import sign
 
